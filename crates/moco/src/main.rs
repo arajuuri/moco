@@ -735,7 +735,7 @@ fn main() {
             let refresh = raw.iter().any(|a| a == "--refresh");
             let all = raw.iter().any(|a| a == "--all");
             if refresh {
-                match Catalog::refresh(&app_dir, "https://models.dev/api.json") {
+                match Catalog::refresh(&app_dir, moco_core::catalog::DEFAULT_URL) {
                     Ok((p, m)) => println!("catalog updated: {p} providers, {m} models"),
                     Err(e) => die(&e),
                 }
@@ -870,6 +870,10 @@ fn main() {
 
     let mut catalog = Catalog::load(&app_dir);
     catalog.apply_config(&cfg.providers);
+    let auto_refresh_off = std::env::var("MOCO_CATALOG_AUTO_REFRESH").is_ok_and(|v| matches!(v.as_str(), "0" | "false" | "off"));
+    if prompt.is_none() && eval_classifier.is_none() && cfg.catalog.auto_refresh && !auto_refresh_off {
+        Catalog::refresh_in_background(&app_dir, moco_core::catalog::DEFAULT_URL);
+    }
     let providers = registry::build(&catalog, &app_dir);
     let (want_provider, _) = config::split_model(&model);
     if !providers.contains_key(want_provider) && !agents.iter().any(|a| a.model.is_some()) {

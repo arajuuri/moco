@@ -160,8 +160,24 @@ pub struct Catalog {
     pub providers: BTreeMap<String, ProviderInfo>,
 }
 
+pub const DEFAULT_URL: &str = "https://models.dev/api.json";
+pub const AUTO_REFRESH_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 pub fn cache_path(app_dir: &Path) -> PathBuf {
     app_dir.join("cache/models.json")
+}
+
+fn stamp_path(app_dir: &Path) -> PathBuf {
+    cache_path(app_dir).with_extension("refresh")
+}
+
+fn file_fresh(path: &Path, max_age: std::time::Duration) -> bool {
+    path.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < max_age)
+}
+
+/// True when `cache/models.json` is missing or older than `max_age`.
+pub fn is_stale(app_dir: &Path, max_age: std::time::Duration) -> bool {
+    !file_fresh(&cache_path(app_dir), max_age)
 }
 
 impl Catalog {
@@ -249,6 +265,40 @@ impl Catalog {
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())?;
         Ok((np, nm))
+    }
+
+    fn claim_auto_refresh(app_dir: &Path, max_age: std::time::Duration) -> bool {
+        if !is_stale(app_dir, max_age) || file_fresh(&stamp_path(app_dir), max_age) {
+            return false;
+        }
+        let stamp = stamp_path(app_dir);
+        if let Some(parent) = stamp.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&stamp, b"");
+        true
+    }
+
+    /// Refresh the cached catalog if it is missing or older than `max_age` (and no attempt was made within `max_age`).
+    pub fn refresh_if_stale(app_dir: &Path, url: &str, max_age: std::time::Duration) -> Result<Option<(usize, usize)>, String> {
+        if !Self::claim_auto_refresh(app_dir, max_age) {
+            return Ok(None);
+        }
+        Catalog::refresh(app_dir, url).map(Some)
+    }
+
+    /// Spawn a background thread to refresh the cached catalog when it is missing or older than 24 hours.
+    /// Never blocks startup; failures are logged at warn level and leave the existing cache untouched.
+    pub fn refresh_in_background(app_dir: &Path, url: &str) {
+        if !Self::claim_auto_refresh(app_dir, AUTO_REFRESH_AGE) {
+            return;
+        }
+        let app_dir = app_dir.to_path_buf();
+        let url = url.to_string();
+        let _ = std::thread::Builder::new().name("catalog-refresh".into()).spawn(move || match Catalog::refresh(&app_dir, &url) {
+            Ok((p, m)) => crate::log_info!("catalog", "background refresh updated: {p} providers, {m} models"),
+            Err(e) => crate::log_warn!("catalog", "background refresh failed: {e}"),
+        });
     }
 
     fn drop_unusable_at_load(&mut self) {
@@ -723,5 +773,54 @@ mod tests {
         let ids = |all: bool| c.listed_models(None, all).into_iter().map(|(_, _, m)| m.id.as_str()).collect::<Vec<_>>();
         assert_eq!(ids(false), ["newest", "recent", "at-cutoff", "custom"], "newest-first; old hidden; undated custom kept");
         assert_eq!(ids(true), ["newest", "recent", "at-cutoff", "old", "custom"], "--all includes older models");
+    }
+
+    #[test]
+    fn refresh_if_stale_updates_stale_cache_skips_fresh_and_keeps_cache_on_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, SystemTime};
+
+        let dir = std::env::temp_dir().join(crate::id::new_id("moco-cat-auto"));
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let cache = cache_path(&dir);
+        let initial = r#"{"p":{"npm":"@ai-sdk/openai-compatible","api":"http://x/v1","models":{"old-m":{"limit":{"context":10}}}}}"#;
+        std::fs::write(&cache, initial).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api.json", listener.local_addr().unwrap());
+        let payload = r#"{"p":{"npm":"@ai-sdk/openai-compatible","api":"http://x/v1","models":{"new-m":{"limit":{"context":20}}}}}"#;
+        let handle = std::thread::spawn(move || {
+            // Serve 1st request with 200 OK, 2nd request with 500 Internal Server Error.
+            for (i, status, body) in [(0, "200 OK", payload), (1, "500 Internal Server Error", "err")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(resp.as_bytes()).unwrap();
+                let _ = i;
+            }
+        });
+
+        let hour = Duration::from_secs(3600);
+        // Fresh cache: no request made.
+        assert_eq!(Catalog::refresh_if_stale(&dir, &url, hour).unwrap(), None);
+        assert!(Catalog::load(&dir).model("p", "old-m").is_some());
+
+        // Backdate cache mtime by 2 hours -> stale -> refreshes from server.
+        let past = SystemTime::now() - Duration::from_secs(7200);
+        std::fs::File::options().write(true).open(&cache).unwrap().set_modified(past).unwrap();
+        assert_eq!(Catalog::refresh_if_stale(&dir, &url, hour).unwrap(), Some((1, 1)));
+        assert!(Catalog::load(&dir).model("p", "new-m").is_some());
+
+        // Backdate both cache and stamp -> failed download leaves cache intact and sets stamp to avoid immediate retry.
+        std::fs::File::options().write(true).open(&cache).unwrap().set_modified(past).unwrap();
+        std::fs::File::options().write(true).open(stamp_path(&dir)).unwrap().set_modified(past).unwrap();
+        assert!(Catalog::refresh_if_stale(&dir, &url, hour).is_err());
+        assert!(Catalog::load(&dir).model("p", "new-m").is_some(), "existing cache kept on failure");
+        assert_eq!(Catalog::refresh_if_stale(&dir, &url, hour).unwrap(), None, "stamp suppresses immediate retry");
+
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

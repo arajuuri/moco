@@ -261,6 +261,23 @@ pub struct Config {
     pub agents: BTreeMap<String, AgentConfig>,
     /// Extra instruction files (paths, `~/` allowed; relative paths resolve against the working directory).
     pub instructions: Vec<String>,
+    /// Model catalog settings (`{"auto_refresh": false}` disables background refresh).
+    pub catalog: CatalogConfig,
+}
+
+/// `catalog`: `{"auto_refresh": true}` (default). When true, interactive `moco` refreshes a missing or >24h-old
+/// `cache/models.json` on a background thread at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CatalogConfig {
+    #[serde(alias = "autoRefresh")]
+    pub auto_refresh: bool,
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        CatalogConfig { auto_refresh: true }
+    }
 }
 
 /// `jobs`: how many background jobs may run at once, `{"max_shells": 8, "max_subagents": 4}`. Starting one more
