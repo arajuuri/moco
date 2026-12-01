@@ -47,6 +47,8 @@ pub struct Limit {
 pub struct Modalities {
     /// `text`, `image`, `pdf`, `audio`, `video`
     pub input: Vec<String>,
+    /// `text`, `audio`, `image`, `video`, etc. Empty = unknown (assume text).
+    pub output: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -58,6 +60,10 @@ pub struct Model {
     pub reasoning: bool,
     /// `Some(false)` means the model cannot call tools, so moco cannot use it. Absent = assume it can.
     pub tool_call: Option<bool>,
+    /// `"deprecated"`, `"beta"`, `"alpha"`, etc., if set by models.dev.
+    pub status: Option<String>,
+    /// ISO release date (`"YYYY-MM-DD"` or `"YYYY-MM"`), if known.
+    pub release_date: Option<String>,
     pub limit: Limit,
     pub cost: Option<Cost>,
     /// From config (`providers.<id>.models.<m>.request` / `.variants`).
@@ -191,15 +197,18 @@ impl Catalog {
     }
 
     /// Cached catalog if present and valid (with the built-in providers pinned), else the embedded snapshot.
+    /// Deprecated and non-text-output models are dropped at load time.
     pub fn load(app_dir: &Path) -> Catalog {
         let embedded = Catalog::embedded();
-        match std::fs::read_to_string(cache_path(app_dir)).ok().and_then(|t| Catalog::parse(&t).ok()) {
+        let mut cat = match std::fs::read_to_string(cache_path(app_dir)).ok().and_then(|t| Catalog::parse(&t).ok()) {
             Some(mut cached) => {
                 cached.pin_builtins(&embedded);
                 cached
             }
             None => embedded,
-        }
+        };
+        cat.drop_unusable_at_load();
+        cat
     }
 
     /// The built-in providers (those in the embedded snapshot) keep the snapshot's base URL, protocol and key
@@ -242,13 +251,61 @@ impl Catalog {
         Ok((np, nm))
     }
 
-    /// Drop providers moco cannot talk to and models that cannot call tools or lack a context size.
+    fn drop_unusable_at_load(&mut self) {
+        for p in self.providers.values_mut() {
+            p.models.retain(|_, m| !m.is_deprecated() && m.outputs_text());
+        }
+        self.providers.retain(|_, p| !p.models.is_empty());
+    }
+
+    /// Drop providers moco cannot talk to and models that cannot call tools, lack a context size, are deprecated,
+    /// or do not produce plain-text output.
     pub fn keep_usable(&mut self) {
         self.providers.retain(|_, p| p.protocol().is_some() && (p.base_url().is_some() || p.protocol() == Some(Protocol::Anthropic)));
         for p in self.providers.values_mut() {
-            p.models.retain(|_, m| m.limit.context > 0 && m.tool_call != Some(false));
+            p.models.retain(|_, m| m.limit.context > 0 && m.tool_call != Some(false) && !m.is_deprecated() && m.outputs_text());
         }
         self.providers.retain(|_, p| !p.models.is_empty());
+    }
+
+    /// Cutoff date (`"YYYY-MM-DD"`) 18 months before the newest `release_date` in the catalog, or `None` if no
+    /// model has a parseable `YYYY-MM-DD` / `YYYY-MM` date.
+    pub fn listing_cutoff(&self) -> Option<String> {
+        let newest = self
+            .providers
+            .values()
+            .flat_map(|p| p.models.values())
+            .filter_map(|m| m.release_date.as_deref().and_then(parse_ym_or_ymd))
+            .max()?;
+        Some(subtract_months(newest, 18))
+    }
+
+    /// Models to show in pickers and `moco models`, sorted newest-first by `release_date` (then `provider/model`).
+    /// When `include_all` is false, models older than `listing_cutoff()` are hidden (models with no `release_date`,
+    /// such as user-configured ones, are always shown).
+    pub fn listed_models<'a>(&'a self, connected: Option<&[String]>, include_all: bool) -> Vec<(&'a str, &'a ProviderInfo, &'a Model)> {
+        let cutoff = if include_all { None } else { self.listing_cutoff() };
+        let mut out = vec![];
+        for (pid, p) in &self.providers {
+            if p.protocol().is_none() || connected.is_some_and(|c| !c.iter().any(|id| id == pid)) {
+                continue;
+            }
+            for m in p.models.values() {
+                if m.tool_call == Some(false) || m.is_deprecated() || !m.outputs_text() {
+                    continue;
+                }
+                if let (Some(cut), Some(date)) = (cutoff.as_deref(), m.release_date.as_deref()) {
+                    if date < cut {
+                        continue;
+                    }
+                }
+                out.push((pid.as_str(), p, m));
+            }
+        }
+        out.sort_by(|(pa, _, ma), (pb, _, mb)| {
+            mb.release_date.as_deref().cmp(&ma.release_date.as_deref()).then_with(|| (*pa, &ma.id).cmp(&(*pb, &mb.id)))
+        });
+        out
     }
 
     fn to_json(&self) -> serde_json::Value {
@@ -258,7 +315,17 @@ impl Catalog {
                 .models
                 .iter()
                 .map(|(mid, m)| {
-                    let mut v = serde_json::json!({"id":m.id,"name":m.name,"reasoning":m.reasoning,"tool_call":m.tool_call,"modalities":{"input":m.modalities.input},"limit":{"context":m.limit.context,"output":m.limit.output}});
+                    let mut mod_v = serde_json::json!({"input": m.modalities.input});
+                    if !m.modalities.output.is_empty() {
+                        mod_v["output"] = serde_json::json!(m.modalities.output);
+                    }
+                    let mut v = serde_json::json!({"id":m.id,"name":m.name,"reasoning":m.reasoning,"tool_call":m.tool_call,"modalities":mod_v,"limit":{"context":m.limit.context,"output":m.limit.output}});
+                    if let Some(s) = &m.status {
+                        v["status"] = s.clone().into();
+                    }
+                    if let Some(d) = &m.release_date {
+                        v["release_date"] = d.clone().into();
+                    }
                     if let Some(c) = &m.cost {
                         v["cost"] = serde_json::to_value(c).unwrap_or_default();
                     }
@@ -346,6 +413,51 @@ impl Model {
     pub fn accepts(&self, kind: &str) -> bool {
         self.modalities.input.is_empty() || self.modalities.input.iter().any(|m| m == kind)
     }
+
+    /// True when the model can produce plain text (or output modalities are unknown).
+    pub fn outputs_text(&self) -> bool {
+        self.modalities.output.is_empty() || self.modalities.output.iter().any(|m| m == "text")
+    }
+
+    pub fn is_deprecated(&self) -> bool {
+        self.status.as_deref() == Some("deprecated")
+    }
+
+    /// Tag shown next to pre-release models (`beta`, `alpha`).
+    pub fn status_tag(&self) -> Option<&str> {
+        match self.status.as_deref() {
+            Some(s @ ("beta" | "alpha")) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+fn parse_ym_or_ymd(s: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = s.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) {
+        return None;
+    }
+    let d: u32 = match parts.next() {
+        Some(ds) => ds.get(..2).unwrap_or(ds).parse().ok()?,
+        None => 1,
+    };
+    Some((y, m, d.clamp(1, 31)))
+}
+
+fn subtract_months((year, month, day): (i32, u32, u32), months: i32) -> String {
+    let total = year * 12 + (month as i32 - 1) - months;
+    let y = total.div_euclid(12);
+    let m = (total.rem_euclid(12) + 1) as u32;
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let max_day = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    format!("{y:04}-{m:02}-{:02}", day.min(max_day))
 }
 
 pub fn cost(model: &Model, u: &Usage) -> Option<f64> {
@@ -560,5 +672,56 @@ mod tests {
         assert!(!c.providers["openai"].keyless_ok && c.providers["openai"].headers["x-team"] == "a");
         assert!(c.model("openai", "gpt-4o").is_some() || !c.providers["openai"].models.is_empty(), "catalog models kept");
         assert!(!c.providers.contains_key("deepseek"));
+    }
+
+    #[test]
+    fn keep_usable_and_load_drop_deprecated_and_non_text_output_models() {
+        let json = r#"{"ok":{"npm":"@ai-sdk/openai-compatible","api":"http://x/v1","models":{
+            "good":{"limit":{"context":10},"modalities":{"input":["text"],"output":["text"]},"status":"beta","release_date":"2026-10-01"},
+            "unknown-out":{"limit":{"context":10},"status":"alpha"},
+            "deprecated":{"limit":{"context":10},"status":"deprecated","modalities":{"output":["text"]}},
+            "audio-only":{"limit":{"context":10},"modalities":{"output":["audio"]}},
+            "image-only":{"limit":{"context":10},"modalities":{"output":["image"]}},
+            "text-and-audio":{"limit":{"context":10},"modalities":{"output":["text","audio"]}}
+        }}}"#;
+        let mut c = Catalog::parse(json).unwrap();
+        c.keep_usable();
+        assert_eq!(c.providers["ok"].models.keys().collect::<Vec<_>>(), ["good", "text-and-audio", "unknown-out"]);
+
+        // Round-trip keeps status, release_date, and modalities.output.
+        let again = Catalog::parse(&c.to_json().to_string()).unwrap();
+        let good = again.model("ok", "good").unwrap();
+        assert_eq!(good.status.as_deref(), Some("beta"));
+        assert_eq!(good.release_date.as_deref(), Some("2026-10-01"));
+        assert_eq!(good.modalities.output, ["text"]);
+        assert_eq!(good.status_tag(), Some("beta"));
+        assert_eq!(again.model("ok", "unknown-out").unwrap().status_tag(), Some("alpha"));
+
+        // Catalog::load also drops deprecated and non-text-output models from an unpruned cache.
+        let dir = std::env::temp_dir().join(crate::id::new_id("moco-cat-load"));
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        std::fs::write(cache_path(&dir), json).unwrap();
+        let loaded = Catalog::load(&dir);
+        assert_eq!(loaded.providers["ok"].models.keys().collect::<Vec<_>>(), ["good", "text-and-audio", "unknown-out"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn listed_models_sorts_newest_first_and_applies_rolling_window() {
+        let c = Catalog::parse(
+            r#"{"p":{"npm":"@ai-sdk/openai-compatible","api":"http://x/v1","models":{
+                "newest":{"limit":{"context":10},"release_date":"2026-08-31"},
+                "recent":{"limit":{"context":10},"release_date":"2025-03-01"},
+                "at-cutoff":{"limit":{"context":10},"release_date":"2025-02-28"},
+                "old":{"limit":{"context":10},"release_date":"2025-02-27"},
+                "custom":{"limit":{"context":0}},
+                "no-tools":{"limit":{"context":10},"tool_call":false,"release_date":"2026-08-01"}
+            }}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.listing_cutoff().as_deref(), Some("2025-02-28"));
+        let ids = |all: bool| c.listed_models(None, all).into_iter().map(|(_, _, m)| m.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids(false), ["newest", "recent", "at-cutoff", "custom"], "newest-first; old hidden; undated custom kept");
+        assert_eq!(ids(true), ["newest", "recent", "at-cutoff", "old", "custom"], "--all includes older models");
     }
 }

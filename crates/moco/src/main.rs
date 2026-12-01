@@ -524,25 +524,26 @@ fn price(m: &moco_core::catalog::Model) -> String {
     }
 }
 
-fn list_models(catalog: &Catalog, app_dir: &std::path::Path, filter: &str, connected_only: bool, limit: usize) -> usize {
+fn list_models(catalog: &Catalog, app_dir: &std::path::Path, filter: &str, connected_only: bool, include_all: bool, limit: usize) -> usize {
     let filter = filter.to_lowercase();
+    let connected: Vec<String> = if connected_only {
+        catalog.providers.iter().filter(|(_, p)| registry::is_connected(p, app_dir)).map(|(id, _)| id.clone()).collect()
+    } else {
+        vec![]
+    };
     let mut shown = 0;
-    for (pid, p) in &catalog.providers {
-        let connected = registry::is_connected(p, app_dir);
-        if (connected_only && !connected) || p.protocol().is_none() {
+    for (pid, p, m) in catalog.listed_models(connected_only.then_some(connected.as_slice()), include_all) {
+        let full = format!("{pid}/{}", m.id);
+        if !filter.is_empty() && !full.to_lowercase().contains(&filter) && !m.name.to_lowercase().contains(&filter) {
             continue;
         }
-        for m in p.models.values() {
-            let full = format!("{pid}/{}", m.id);
-            if !filter.is_empty() && !full.to_lowercase().contains(&filter) && !m.name.to_lowercase().contains(&filter) {
-                continue;
-            }
-            if shown >= limit {
-                return shown + 1; // signals "more"
-            }
-            println!("{}{full:<48} ctx {:<7} {}", if connected { "* " } else { "  " }, human(m.limit.context), price(m));
-            shown += 1;
+        if shown >= limit {
+            return shown + 1; // signals "more"
         }
+        let is_conn = connected_only || registry::is_connected(p, app_dir);
+        let tag = m.status_tag().map_or(String::new(), |s| format!(" [{s}]"));
+        println!("{}{full:<48} ctx {:<7} {}{tag}", if is_conn { "* " } else { "  " }, human(m.limit.context), price(m));
+        shown += 1;
     }
     shown
 }
@@ -732,6 +733,7 @@ fn main() {
         }
         Some("models") => {
             let refresh = raw.iter().any(|a| a == "--refresh");
+            let all = raw.iter().any(|a| a == "--all");
             if refresh {
                 match Catalog::refresh(&app_dir, "https://models.dev/api.json") {
                     Ok((p, m)) => println!("catalog updated: {p} providers, {m} models"),
@@ -742,12 +744,12 @@ fn main() {
             let cwd = std::env::current_dir().unwrap_or_default();
             let mut catalog = Catalog::load(&app_dir);
             catalog.apply_config(&config::load(&app_dir, &cwd).config.providers);
-            if filter.is_empty() {
+            if filter.is_empty() && !all {
                 for p in catalog.providers.values().filter(|p| p.protocol().is_some()) {
                     println!("{}", provider_line(p, &app_dir));
                 }
-                println!("\n`moco models <filter>` lists models; * marks connected providers.");
-            } else if list_models(&catalog, &app_dir, &filter, false, 60) > 60 {
+                println!("\n`moco models <filter>` lists models (--all includes older ones); * marks connected providers.");
+            } else if list_models(&catalog, &app_dir, &filter, false, all, 60) > 60 {
                 println!("... more; narrow the filter");
             }
             return;
@@ -796,7 +798,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: moco [--continue | --session ID] [--model PROVIDER/MODEL] [--agent ID] [--permission-mode manual|auto] [--effort LEVEL] [--dir PATH] [-p PROMPT [--max-cost USD] [--max-steps N]] [--plain] [--version]\n       -p exit status: 0 done, 1 failed, 2 usage error, 3 stopped by a spending limit (--max-cost, --max-steps or the `limits` config)\n       moco sessions [--all] [--archived] | rename ID TITLE | archive ID | unarchive ID\n       moco models [FILTER] [--refresh]\n       moco auth PROVIDER\n       moco logs [--follow] [--lines N] [--path]\n       moco permissions [--dir DIR] [remove N | remove ACTION PATTERN | clear]\n\nlogging: MOCO_LOG=error|warn|info|debug|trace (default warn; `warn,mcp=trace` sets one target) or the `log` config key.\n         Files: <data dir>/data/logs/moco-YYYY-MM-DD.log (7 days kept). Nothing is ever printed to the terminal."
+                    "usage: moco [--continue | --session ID] [--model PROVIDER/MODEL] [--agent ID] [--permission-mode manual|auto] [--effort LEVEL] [--dir PATH] [-p PROMPT [--max-cost USD] [--max-steps N]] [--plain] [--version]\n       -p exit status: 0 done, 1 failed, 2 usage error, 3 stopped by a spending limit (--max-cost, --max-steps or the `limits` config)\n       moco sessions [--all] [--archived] | rename ID TITLE | archive ID | unarchive ID\n       moco models [FILTER] [--refresh] [--all]\n       moco auth PROVIDER\n       moco logs [--follow] [--lines N] [--path]\n       moco permissions [--dir DIR] [remove N | remove ACTION PATTERN | clear]\n\nlogging: MOCO_LOG=error|warn|info|debug|trace (default warn; `warn,mcp=trace` sets one target) or the `log` config key.\n         Files: <data dir>/data/logs/moco-YYYY-MM-DD.log (7 days kept). Nothing is ever printed to the terminal."
                 );
                 return;
             }
@@ -1397,7 +1399,7 @@ fn main() {
                 } else if arg.contains('/') && !arg.contains(' ') && engine.catalog().providers.contains_key(arg.split('/').next().unwrap_or("")) {
                     println!("provider '{}' is not connected; run `moco auth {}`", arg.split('/').next().unwrap_or(""), arg.split('/').next().unwrap_or(""));
                 } else {
-                    let n = list_models(engine.catalog(), &app_dir, arg, true, 25);
+                    let n = list_models(engine.catalog(), &app_dir, arg, true, false, 25);
                     if n == 0 {
                         println!("no connected model matches '{arg}'");
                     } else if n > 25 {

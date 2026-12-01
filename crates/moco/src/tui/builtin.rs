@@ -115,16 +115,12 @@ fn err(app: &mut App, msg: impl Into<String>) {
 fn model_items(host: &Host, current: &str) -> Vec<PickItem> {
     let connected = host.engine.connected_providers();
     let mut out = vec![];
-    for (pid, p) in &host.engine.catalog().providers {
-        if !connected.contains(pid) {
-            continue;
-        }
-        for m in p.models.values().filter(|m| m.tool_call != Some(false)) {
-            let full = format!("{pid}/{}", m.id);
-            let price = m.cost.as_ref().map_or("no price".to_string(), |c| format!("${}/{} per M", c.input, c.output));
-            let now = if full == current { "  (current)" } else { "" };
-            out.push(PickItem { detail: format!("ctx {}  {price}  {}{now}", human(m.limit.context), m.name), label: full.clone(), value: full });
-        }
+    for (pid, _, m) in host.engine.catalog().listed_models(Some(&connected), false) {
+        let full = format!("{pid}/{}", m.id);
+        let price = m.cost.as_ref().map_or("no price".to_string(), |c| format!("${}/{} per M", c.input, c.output));
+        let tag = m.status_tag().map_or(String::new(), |s| format!(" [{s}]"));
+        let now = if full == current { "  (current)" } else { "" };
+        out.push(PickItem { detail: format!("ctx {}  {price}  {}{tag}{now}", human(m.limit.context), m.name), label: full.clone(), value: full });
     }
     out
 }
