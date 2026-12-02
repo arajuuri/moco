@@ -43,7 +43,7 @@ xattr -d com.apple.quarantine ./moco
 | `moco --max-cost USD` / `--max-steps N` | Stop the run when it has cost that much, or taken that many steps (see `limits` in config) |
 | `moco --effort LEVEL` | Reasoning effort for this session (see Reasoning effort) |
 | `moco --plain` / `--tui` | Force the line-based chat, or the full-screen UI |
-| `moco models [filter] [--refresh]` | Providers with connection state, or models with context size and price; `--refresh` downloads the full catalog |
+| `moco models [filter] [--refresh] [--all]` | Providers with connection state, or models newest-first with context size and price; `--refresh` downloads the full catalog, `--all` includes older models |
 | `moco auth PROVIDER` | Store an API key |
 | `moco sessions [--all] [--archived]` | List sessions; `rename ID TITLE`, `archive ID`, `unarchive ID`; `export ID [--md\|--json\|--jsonl] [--children] [--include-hidden] [-o FILE]` writes a transcript (Markdown by default, to stdout without `-o`; read-only, safe while the session runs). Exports are **not redacted**: pasted keys and tool output appear as stored |
 | `moco logs [--follow] [--lines N] [--path]` | Show the end of the newest log file, follow it, or print the log directory (see "Logging") |
@@ -214,7 +214,7 @@ Only a run that starts a session creates a log: `--help`, `--version`, `logs`, `
 
 ## Where things are stored
 
-Everything is under `~/Library/Application Support/moco/` (`MOCO_HOME` overrides): `auth.json` (keys), `config/`, `cache/models.json` (refreshed catalog), `data/moco.db` (sessions, SQLite), `data/snapshots/` (undo data, pruned after 30 idle days), `data/tool-output/`, `data/logs/` (diagnostic log, 7 days). The directory and what moco keeps about you there (`auth.json`, `mcp-auth.json` and all of `data/`) are private to you: directories 0700, files 0600. An older install's `data/` is tightened at the next start, and so is the directory itself in its default location; a looser `MOCO_HOME` is left as you set it, with a warning suggesting `chmod 700`. `moco sessions export -o FILE` and `/export` create new files 0600, since transcripts are not redacted. Nothing is sent anywhere except to the model provider you chose and the URLs the model fetches.
+Everything is under `~/Library/Application Support/moco/` (`MOCO_HOME` overrides): `auth.json` (keys), `config/`, `cache/models.json` (refreshed catalog; updated automatically in the background on interactive start when missing or older than 24 hours—set `"catalog": {"auto_refresh": false}` or `MOCO_CATALOG_AUTO_REFRESH=0` to disable), `data/moco.db` (sessions, SQLite), `data/snapshots/` (undo data, pruned after 30 idle days), `data/tool-output/`, `data/logs/` (diagnostic log, 7 days). The directory and what moco keeps about you there (`auth.json`, `mcp-auth.json` and all of `data/`) are private to you: directories 0700, files 0600. An older install's `data/` is tightened at the next start, and so is the directory itself in its default location; a looser `MOCO_HOME` is left as you set it, with a warning suggesting `chmod 700`. `moco sessions export -o FILE` and `/export` create new files 0600, since transcripts are not redacted. Nothing is sent anywhere except to the model provider you chose and the URLs the model fetches.
 
 ## Environment variables
 

@@ -24,14 +24,27 @@ def trim(data, keep):
         for mid, m in p.get("models", {}).items():
             if not m.get("tool_call"):
                 continue
+            if m.get("status") == "deprecated":
+                continue
+            mod = m.get("modalities") or {}
+            out_mod = mod.get("output") or []
+            if out_mod and "text" not in out_mod:
+                continue
             c = m.get("cost") or {}
+            modalities = {"input": mod.get("input", [])}
+            if out_mod:
+                modalities["output"] = out_mod
             entry = {
                 "id": mid,
                 "name": m.get("name", mid),
                 "reasoning": bool(m.get("reasoning")),
-                "modalities": {"input": (m.get("modalities") or {}).get("input", [])},
+                "modalities": modalities,
                 "limit": {"context": (m.get("limit") or {}).get("context", 0), "output": (m.get("limit") or {}).get("output", 0)},
             }
+            if m.get("status"):
+                entry["status"] = m["status"]
+            if m.get("release_date"):
+                entry["release_date"] = m["release_date"]
             if "input" in c and "output" in c:
                 entry["cost"] = {k: c[k] for k in ("input", "output", "cache_read", "cache_write") if k in c}
                 tiers = [

@@ -133,3 +133,47 @@ fn moco_models_shows_no_experimental_label() {
     assert!(!line("openai").contains("experimental") && !line("google").contains("experimental"), "{text}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn moco_models_filters_and_sorts_newest_first() {
+    let dir = std::env::temp_dir().join(format!("moco-models-filter-{}", std::process::id()));
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join("cache")).unwrap();
+    let config = dir.join("moco.jsonc");
+    std::fs::write(&config, "{}").unwrap();
+    std::fs::write(
+        home.join("cache/models.json"),
+        r#"{"p":{"npm":"@ai-sdk/openai-compatible","api":"http://x/v1","models":{
+            "newest":{"limit":{"context":100000},"status":"beta","release_date":"2026-10-01"},
+            "recent":{"limit":{"context":100000},"release_date":"2026-01-01"},
+            "old":{"limit":{"context":100000},"release_date":"2024-01-01"},
+            "deprecated":{"limit":{"context":100000},"status":"deprecated","release_date":"2026-10-01"},
+            "audio-only":{"limit":{"context":100000},"modalities":{"output":["audio"]},"release_date":"2026-10-01"}
+        }}}"#,
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_moco"))
+            .arg("models")
+            .arg("p/")
+            .args(extra)
+            .current_dir(&dir)
+            .env("MOCO_HOME", &home)
+            .env("MOCO_CONFIG", &config)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let text = run(&[]);
+    let n_pos = text.find("p/newest").expect(&text);
+    let r_pos = text.find("p/recent").expect(&text);
+    assert!(n_pos < r_pos, "newest-first order:\n{text}");
+    assert!(text.contains("[beta]"), "beta marker:\n{text}");
+    assert!(!text.contains("p/old") && !text.contains("p/deprecated") && !text.contains("p/audio-only"), "filtered:\n{text}");
+
+    let all_text = run(&["--all"]);
+    assert!(all_text.contains("p/old") && !all_text.contains("p/deprecated") && !all_text.contains("p/audio-only"), "--all:\n{all_text}");
+    let _ = std::fs::remove_dir_all(dir);
+}
