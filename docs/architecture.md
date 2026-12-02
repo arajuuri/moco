@@ -191,7 +191,8 @@ One adapter per wire protocol: Anthropic Messages, OpenAI-compatible Chat Comple
 Responses is the default for the built-in `openai` provider (`ProviderInfo::protocol`, archive#185); Gemini has been
 verified live. `provider/registry.rs` builds a client for every catalog
 provider that has a key, wrapped in `Logged`. The catalog (`catalog.rs`) comes from models.dev and gives context limits,
-prices and capabilities; config can add or override providers. A downloaded catalog cannot change the base URL, key
+prices and capabilities; config can add or override providers. When an OpenAI key is configured, catalog refresh
+also queries `GET /v1/models` and keeps only OpenAI models the key can access. A downloaded catalog cannot change the base URL, key
 variables or protocol of a provider in the embedded snapshot (`Catalog::pin_builtins`). The shared HTTP agent
 (`provider::new_agent`) follows no redirects, because ureq would carry custom key headers to the redirect target.
 
