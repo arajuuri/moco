@@ -67,9 +67,12 @@ fn escape(s: &str) -> String {
 /// is needed for paths that do not exist yet too (a `.moco` the command might create under `/var/folders`, which is
 /// `/private/var/folders`), so the existing part is resolved and the rest appended.
 fn variants(p: &Path) -> Vec<PathBuf> {
-    let mut v = vec![p.to_path_buf()];
-    let real = crate::tools::real_path(p);
-    if real != p {
+    // Without a trailing slash (`$TMPDIR` has one on macOS): Seatbelt on Lion refuses `(subpath "/x/")` (#36). Going
+    // through components also drops `.` segments, which do not change what the path names.
+    let clean = |p: &Path| p.components().collect::<PathBuf>();
+    let mut v = vec![clean(p)];
+    let real = clean(&crate::tools::real_path(p));
+    if real != v[0] {
         v.push(real);
     }
     v
@@ -384,6 +387,19 @@ mod tests {
         assert!(p.ends_with("(deny network-outbound)\n(allow network-outbound (remote ip \"localhost:*\") (remote unix-socket))\n"), "{p}");
         let on = cfg(&[], Some(true)).profile(Path::new("/nonexistent/p"), &env("/nonexistent/h"));
         assert!(!on.contains("network"));
+    }
+
+    /// Lion's `sandbox-exec` refuses a `subpath` that ends in a slash ("subpaths must not end with a slash", #36). macOS
+    /// sets `$TMPDIR` with one (`/var/folders/xx/T/`), and `sandbox.writable` or the project path may have one too.
+    #[test]
+    fn no_rule_path_ends_in_a_slash() {
+        let mut e = env("/nonexistent/h/");
+        e.tmpdir = Some("/nonexistent/tmp/".into());
+        let p = cfg(&["/opt/out/", "~/extra/"], None).profile(Path::new("/nonexistent/proj/"), &e);
+        let bad: Vec<&str> = p.lines().filter(|l| l.trim_start().starts_with('(') && l.trim_end().trim_end_matches(')').ends_with("/\"")).collect();
+        assert!(bad.is_empty(), "{bad:?}\n{p}");
+        assert!(p.contains("(subpath \"/nonexistent/tmp\")") && p.contains("(subpath \"/opt/out\")") && p.contains("(subpath \"/nonexistent/h/extra\")"), "{p}");
+        assert!(writable(&p, "/nonexistent/tmp/x") && !writable(&p, "/nonexistent/proj/.git/config"), "{p}");
     }
 
     #[test]
