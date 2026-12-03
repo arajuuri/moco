@@ -192,7 +192,11 @@ impl Parser {
                 let e = &v["response"]["error"];
                 return Err(classify_event(e["code"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or("the response failed")));
             }
-            "error" => return Err(classify_event(v["code"].as_str().unwrap_or(""), v["message"].as_str().unwrap_or("provider error"))),
+            // OpenAI nests the details under `error` (seen live for context_length_exceeded, #6); the docs show them flat.
+            "error" => {
+                let e = if v["error"].is_object() { &v["error"] } else { &v };
+                return Err(classify_event(e["code"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or("provider error")));
+            }
             _ => {} // created, in_progress, content_part.*, *.done, function_call_arguments.delta, ...
         }
         Ok(out)
@@ -293,6 +297,10 @@ mod tests {
         let overflow = end(r#"{"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}}"#).unwrap_err();
         assert!(matches!(overflow, ProviderError::ContextOverflow(_)));
         assert!(matches!(end(r#"{"type":"error","code":"rate_limit_exceeded","message":"slow down"}"#), Err(ProviderError::RateLimit { .. })));
+        // Seen live (#6): OpenAI nests the details of an `error` event under `error`.
+        let nested = end(r#"{"type":"error","error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model. Please adjust your input and try again.","param":"input"},"sequence_number":2}"#).unwrap_err();
+        assert!(matches!(&nested, ProviderError::ContextOverflow(m) if m.contains("exceeds the context window")), "{nested:?}");
+        assert!(matches!(end(r#"{"type":"error","error":{"code":"rate_limit_exceeded","message":"slow down"}}"#), Err(ProviderError::RateLimit { .. })));
         assert!(matches!(end(r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"oops"}}}"#), Err(ProviderError::Internal { .. })));
         assert!(matches!(end(r#"{"type":"error","code":"invalid_api_key","message":"bad key"}"#), Err(ProviderError::Auth(_))));
         assert!(matches!(end(r#"{"type":"error","code":"insufficient_quota","message":"out of credit"}"#), Err(ProviderError::InvalidRequest(_))), "not retried");

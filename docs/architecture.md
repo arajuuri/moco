@@ -189,7 +189,14 @@ share it on purpose. Session exports (`moco sessions export -o`, `/export`) are 
 
 One adapter per wire protocol: Anthropic Messages, OpenAI-compatible Chat Completions, OpenAI Responses and Gemini.
 Responses is the default for the built-in `openai` provider (`ProviderInfo::protocol`, archive#185); Gemini has been
-verified live. `provider/registry.rs` builds a client for every catalog
+verified live. Both OpenAI protocols were run against api.openai.com for #6 (2026-12-03, with the `gpt-5`, `gpt-4o`
+and `gpt-6` families): tool chains, `--continue`, effort levels, image and PDF input (Chat Completions accepts the `file`
+part), unknown model and bad key, a reply cut off at the output limit, and context overflow with compaction.
+Responses keeps reasoning summaries (`summary: "auto"`); Chat Completions has no summary channel. Switching models
+mid-session on Responses worked between `gpt-5-mini`, `gpt-5.4-nano` and `gpt-4o-mini`. On Responses the context
+overflow arrives as an `error` event with the details nested under `error`, which `classify_event` reads (without
+that it showed only "provider error"). Not verified: the cost line against the OpenAI usage dashboard, and
+reasoning items rejected after a switch to a model that cannot take them (none was seen). `provider/registry.rs` builds a client for every catalog
 provider that has a key, wrapped in `Logged`. The catalog (`catalog.rs`) comes from models.dev and gives context limits,
 prices and capabilities; config can add or override providers. When an OpenAI key is configured, catalog refresh
 also queries `GET /v1/models` and keeps only OpenAI models the key can access. A downloaded catalog cannot change the base URL, key
