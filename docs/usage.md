@@ -43,7 +43,7 @@ xattr -d com.apple.quarantine ./moco
 | `moco --max-cost USD` / `--max-steps N` | Stop the run when it has cost that much, or taken that many steps (see `limits` in config) |
 | `moco --effort LEVEL` | Reasoning effort for this session (see Reasoning effort) |
 | `moco --plain` / `--tui` | Force the line-based chat, or the full-screen UI |
-| `moco models [filter] [--refresh] [--all]` | Providers with connection state, or models newest-first with context size and price; `--refresh` downloads the full catalog, `--all` includes older models |
+| `moco models [filter] [--refresh] [--all]` | Providers with connection state, or models newest-first with context size and price; `--refresh` downloads the full catalog (and filters OpenAI models to those accessible to your key), `--all` includes older models |
 | `moco auth PROVIDER` | Store an API key |
 | `moco sessions [--all] [--archived]` | List sessions; `rename ID TITLE`, `archive ID`, `unarchive ID`; `export ID [--md\|--json\|--jsonl] [--children] [--include-hidden] [-o FILE]` writes a transcript (Markdown by default, to stdout without `-o`; read-only, safe while the session runs). Exports are **not redacted**: pasted keys and tool output appear as stored |
 | `moco logs [--follow] [--lines N] [--path]` | Show the end of the newest log file, follow it, or print the log directory (see "Logging") |

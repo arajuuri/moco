@@ -258,6 +258,7 @@ impl Catalog {
             .map_err(|e| format!("reading {url}: {e}"))?;
         let mut cat = Catalog::parse(&body)?;
         cat.keep_usable();
+        cat.intersect_openai(app_dir);
         let (np, nm) = (cat.providers.len(), cat.providers.values().map(|p| p.models.len()).sum());
         let out = serde_json::to_string(&cat.to_json()).map_err(|e| e.to_string())?;
         let path = cache_path(app_dir);
@@ -265,6 +266,52 @@ impl Catalog {
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())?;
         Ok((np, nm))
+    }
+
+    /// When an OpenAI API key is configured, query `GET /v1/models` and keep only OpenAI catalog models that the
+    /// key can access. Errors are logged and ignored so refresh still succeeds with the models.dev catalog.
+    fn intersect_openai(&mut self, app_dir: &Path) {
+        if !self.providers.contains_key("openai") {
+            return;
+        }
+        let embedded = Catalog::embedded();
+        let (mut base_url, mut env, mut headers) = match embedded.providers.get("openai") {
+            Some(p) => (
+                p.base_url().unwrap_or_else(|| "https://api.openai.com/v1".into()),
+                p.env.clone(),
+                BTreeMap::new(),
+            ),
+            None => ("https://api.openai.com/v1".into(), vec!["OPENAI_API_KEY".into()], BTreeMap::new()),
+        };
+        let cwd = std::env::current_dir().unwrap_or_default();
+        if let Some(pc) = crate::config::load(app_dir, &cwd).config.providers.get("openai") {
+            if pc.disabled {
+                return;
+            }
+            if let Some(u) = &pc.base_url {
+                base_url = u.trim_end_matches('/').to_string();
+            }
+            if !pc.env.is_empty() {
+                env = pc.env.clone();
+            }
+            headers = pc.headers.clone();
+        }
+        let Some(key) = crate::auth::load_key_with("openai", &env, app_dir) else {
+            return;
+        };
+        crate::log::add_secret(&key);
+        match fetch_openai_models(&base_url, &key, &headers) {
+            Ok(available) if available.is_empty() => {
+                crate::log_warn!("catalog", "openai /models returned no models; keeping catalog models");
+            }
+            Ok(available) => {
+                if let Some(openai) = self.providers.get_mut("openai") {
+                    openai.models.retain(|id, _| available.contains(id));
+                }
+                self.providers.retain(|_, p| !p.models.is_empty());
+            }
+            Err(e) => crate::log_warn!("catalog", "openai /models failed (keeping catalog models): {e}"),
+        }
     }
 
     fn claim_auto_refresh(app_dir: &Path, max_age: std::time::Duration) -> bool {
@@ -508,6 +555,36 @@ fn subtract_months((year, month, day): (i32, u32, u32), months: i32) -> String {
         _ => 31,
     };
     format!("{y:04}-{m:02}-{:02}", day.min(max_day))
+}
+
+#[derive(Deserialize)]
+struct OpenAiModelsList {
+    data: Vec<OpenAiModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiModelEntry {
+    id: String,
+}
+
+fn fetch_openai_models(base_url: &str, api_key: &str, headers: &BTreeMap<String, String>) -> Result<std::collections::HashSet<String>, String> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(15))
+        .redirects(0)
+        .build();
+    let mut req = agent.get(&url).set("authorization", &format!("Bearer {api_key}"));
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    let body = req
+        .call()
+        .map_err(|e| format!("fetching {url}: {e}"))?
+        .into_string()
+        .map_err(|e| format!("reading {url}: {e}"))?;
+    let parsed: OpenAiModelsList = serde_json::from_str(&body).map_err(|e| format!("parsing {url}: {e}"))?;
+    Ok(parsed.data.into_iter().map(|m| m.id).collect())
 }
 
 pub fn cost(model: &Model, u: &Usage) -> Option<f64> {
@@ -821,6 +898,131 @@ mod tests {
         assert_eq!(Catalog::refresh_if_stale(&dir, &url, hour).unwrap(), None, "stamp suppresses immediate retry");
 
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refresh_intersects_openai_with_v1_models_when_key_is_configured() {
+        use crate::provider::testserver::{error as http_error, serve, Canned};
+
+        let dir = std::env::temp_dir().join(crate::id::new_id("moco-cat-openai"));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        crate::auth::store_key("openai", "sk-test-123", &dir).unwrap();
+
+        let catalog_json = serde_json::json!({
+            "openai": {
+                "npm": "@ai-sdk/openai",
+                "models": {
+                    "gpt-4o": { "limit": { "context": 128000 } },
+                    "gpt-5": { "limit": { "context": 400000 } },
+                    "gpt-5.3-codex-spark": { "limit": { "context": 128000 } },
+                    "o3-mini": { "limit": { "context": 200000 } }
+                }
+            },
+            "anthropic": {
+                "npm": "@ai-sdk/anthropic",
+                "models": {
+                    "claude-sonnet-5-5": { "limit": { "context": 1000000 } }
+                }
+            }
+        })
+        .to_string();
+
+        // Serve models.dev catalog twice (for the two refresh calls below).
+        let catalog_srv = serve(vec![
+            Canned { status: 200, headers: vec![("Content-Type", "application/json".into())], body: catalog_json.clone() },
+            Canned { status: 200, headers: vec![("Content-Type", "application/json".into())], body: catalog_json },
+        ]);
+        let openai_srv = serve(vec![
+            Canned {
+                status: 200,
+                headers: vec![("Content-Type", "application/json".into())],
+                body: r#"{"object":"list","data":[{"id":"gpt-4o"},{"id":"gpt-5"},{"id":"whisper-1"}]}"#.into(),
+            },
+            http_error(500, "internal error", vec![]),
+        ]);
+
+        std::fs::write(
+            dir.join("config/moco.jsonc"),
+            serde_json::json!({
+                "providers": {
+                    "openai": {
+                        "base_url": format!("{}/v1", openai_srv.url),
+                        "headers": { "x-custom": "val" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (np, nm) = Catalog::refresh(&dir, &format!("{}/api.json", catalog_srv.url)).unwrap();
+        assert_eq!((np, nm), (2, 3), "2 providers, 2 accessible openai models + 1 anthropic model");
+
+        let loaded = Catalog::load(&dir);
+        let openai_ids: Vec<&str> = loaded.providers["openai"].models.keys().map(String::as_str).collect();
+        assert_eq!(openai_ids, ["gpt-4o", "gpt-5"], "inaccessible openai models are hidden");
+        assert!(loaded.model("anthropic", "claude-sonnet-5-5").is_some(), "other providers are untouched");
+
+        let reqs = openai_srv.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let head = reqs[0].0.to_lowercase();
+        assert!(head.starts_with("get /v1/models "), "unexpected request line: {}", reqs[0].0);
+        assert!(head.contains("authorization: bearer sk-test-123"), "missing bearer auth: {}", reqs[0].0);
+        assert!(head.contains("x-custom: val"), "missing custom header: {}", reqs[0].0);
+        drop(reqs);
+
+        // If /v1/models fails, refresh still succeeds and falls back to the full models.dev catalog.
+        let (np2, nm2) = Catalog::refresh(&dir, &format!("{}/api.json", catalog_srv.url)).unwrap();
+        assert_eq!((np2, nm2), (2, 5));
+        let loaded2 = Catalog::load(&dir);
+        assert_eq!(loaded2.providers["openai"].models.len(), 4);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refresh_skips_openai_intersection_when_no_key_is_configured() {
+        use crate::provider::testserver::{serve, Canned};
+
+        if !std::env::var("OPENAI_API_KEY").map_or(true, |v| v.is_empty()) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(crate::id::new_id("moco-cat-nokey"));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+
+        let catalog_json = serde_json::json!({
+            "openai": {
+                "npm": "@ai-sdk/openai",
+                "models": {
+                    "gpt-4o": { "limit": { "context": 128000 } },
+                    "gpt-5.3-codex-spark": { "limit": { "context": 128000 } }
+                }
+            }
+        })
+        .to_string();
+
+        let catalog_srv = serve(vec![Canned { status: 200, headers: vec![("Content-Type", "application/json".into())], body: catalog_json }]);
+        let openai_srv = serve(vec![]);
+        // Point openai at a custom env var that is guaranteed unset, so the host's OPENAI_API_KEY cannot interfere.
+        std::fs::write(
+            dir.join("config/moco.jsonc"),
+            serde_json::json!({
+                "providers": {
+                    "openai": {
+                        "base_url": format!("{}/v1", openai_srv.url),
+                        "env": ["MOCO_TEST_UNSET_OPENAI_KEY_29"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (np, nm) = Catalog::refresh(&dir, &format!("{}/api.json", catalog_srv.url)).unwrap();
+        assert_eq!((np, nm), (1, 2));
+        assert!(openai_srv.requests.lock().unwrap().is_empty(), "no /v1/models call without a key");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }
