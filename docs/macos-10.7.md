@@ -161,6 +161,9 @@ Verified on Lion 10.7.5 (11G63) with that binary:
   `.git/hooks`, `.git/config`, `.moco` and the like, credential reads denied) was checked there on 2026-11-10 with git
   1.7.12: commits, branches and checkout work inside it, and writes to the protected paths, renaming `.git` or the
   project, a hard link to `.git/config` and reading `auth.json` are refused. The same checks pass on Mojave.
+  Lion's `sandbox-exec` refuses a `subpath` that ends in a slash ("subpaths must not end with a slash"). `$TMPDIR` ends
+  in one on macOS, so for a while the profile failed outright and every sandboxed shell command exited 65 (found on
+  2026-12-03, #36). Rule paths are now written without a trailing slash, and `no_rule_path_ends_in_a_slash` covers it.
 - The TUI over an SSH pty (`TERM=xterm-256color`) draws the header, input box and spinner with Unicode box-drawing
   glyphs, sends a message, shows the error and exits cleanly.
 - A real session with a valid Anthropic key (2026-11-08, TUI in auto mode): it read and edited a file, ran
