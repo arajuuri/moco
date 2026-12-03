@@ -125,14 +125,23 @@ def send(b):
     os.write(fd, b)
 
 
-def wait_exit(timeout=10):
+def wait_exit(timeout=10, resend=None):
+    # `resend` is a key to send again every half second until moco exits. Ctrl-D only quits once the turn is over, and
+    # the reply can be on screen a moment before that, so a single press right after it can be ignored.
     end = time.time() + timeout
+    next_send = time.time() + 0.5
     while time.time() < end:
         pump(0.1)
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:
             pump(0.2)
             return status
+        if resend and time.time() >= next_send:
+            next_send = time.time() + 0.5
+            try:
+                send(resend)
+            except OSError:
+                pass
     fail("moco did not exit")
 
 
@@ -313,8 +322,9 @@ elif scenario in ("jobresume", "jobresume-off"):
             fail("auto_resume is off, but the assistant was run without a key press")
         send(b"\r")
         wait_for(r"ThejobprintedJOB-RESULT-42\.", timeout=20)
+    # The reply is drawn before the turn ends, and Ctrl-D is ignored until then: press it again until moco quits.
     send(b"\x04")
-    check_restored(wait_exit())
+    check_restored(wait_exit(resend=b"\x04"))
 elif scenario == "newsession":
     # A prompt typed after /new must run in the new session (it used to be queued in the old one, so nothing happened).
     send(b"/new\r")
