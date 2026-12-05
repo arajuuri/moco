@@ -365,11 +365,13 @@ impl Snapshots {
         // Files are read by their symlink-free name, through folders opened without following symlinks.
         let real_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         let mut open_dir = None;
+        let in_git_repo = real_dir.ancestors().any(|a| a.join(".git").exists());
         let walker = WalkBuilder::new(dir)
             .hidden(false)
             .git_ignore(true)
             .git_global(true)
             .git_exclude(true)
+            .parents(in_git_repo)
             .require_git(false)
             .follow_links(false)
             .filter_entry(|e| e.file_name() != ".git" && !(e.file_type().is_some_and(|t| t.is_dir()) && e.depth() > 0 && heavy_dir(e.path())))
@@ -785,6 +787,14 @@ mod tests {
         // The session directory itself is snapshotted even if it is tagged (the user chose to work there).
         t.put("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
         assert!(t.snaps.manifest(&t.cap(None)).unwrap().files.contains_key("notes.txt"));
+        // #35: a stray `.gitignore` in a non-git parent directory above the session must not hide `docs/target/readme.md`.
+        std::fs::write(t.root.join(".gitignore"), "target/\n").unwrap();
+        let m = t.snaps.manifest(&t.cap(None)).unwrap();
+        assert!(m.files.contains_key("docs/target/readme.md"), "stray parent .gitignore outside a repo must not apply: {:?}", m.files.keys().collect::<Vec<_>>());
+        // Inside an actual git repository, the repo root's `.gitignore` still applies to subdirectories.
+        std::fs::create_dir_all(t.root.join(".git")).unwrap();
+        let m = t.snaps.manifest(&t.cap(None)).unwrap();
+        assert!(!m.files.contains_key("docs/target/readme.md"), "repo root .gitignore should still apply to subdirectories");
     }
 
     #[test]
