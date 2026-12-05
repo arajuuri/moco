@@ -167,6 +167,12 @@ fn finish(body: &mut Value, req: &Request) {
     }
 }
 
+/// Bedrock Converse: only the config overlay. Reasoning controls differ per model family and live in
+/// `additionalModelRequestFields`, which a model's `body` overlay can set; `effort` is not translated yet.
+pub fn shape_converse(body: &mut Value, req: &Request) {
+    finish(body, req);
+}
+
 pub fn shape_anthropic(body: &mut Value, req: &Request) {
     let effort = req.effort.as_deref();
     match anthropic_kind(&req.model, true) {

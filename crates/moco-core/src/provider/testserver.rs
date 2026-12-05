@@ -48,7 +48,22 @@ pub fn stall(head: Option<&str>, hold: std::time::Duration) -> Server {
     Server { url, requests }
 }
 
+/// A canned response with a binary body (AWS event-stream).
+pub struct RawCanned {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+pub fn event_stream(body: Vec<u8>) -> RawCanned {
+    RawCanned { status: 200, headers: vec![("Content-Type", "application/vnd.amazon.eventstream".into())], body }
+}
+
 pub fn serve(responses: Vec<Canned>) -> Server {
+    serve_raw(responses.into_iter().map(|c| RawCanned { status: c.status, headers: c.headers, body: c.body.into_bytes() }).collect())
+}
+
+pub fn serve_raw(responses: Vec<RawCanned>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(vec![]));
@@ -85,8 +100,9 @@ pub fn serve(responses: Vec<Canned>) -> Server {
                 out.push_str(&format!("{k}: {v}\r\n"));
             }
             out.push_str("\r\n");
-            out.push_str(&resp.body);
-            let _ = sock.write_all(out.as_bytes());
+            let mut bytes = out.into_bytes();
+            bytes.extend_from_slice(&resp.body);
+            let _ = sock.write_all(&bytes);
         }
     });
     Server { url, requests }
