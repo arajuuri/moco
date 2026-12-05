@@ -663,9 +663,22 @@ fn main() {
     match raw.first().map(String::as_str) {
         Some("auth") => {
             let Some(provider) = raw.get(1) else { die("usage: moco auth <provider>   (reads the key from stdin)") };
-            let catalog = Catalog::load(&app_dir);
+            let mut catalog = Catalog::load(&app_dir);
             let builtin_service = matches!(provider.as_str(), "typesafe" | "brave" | "tavily" | "exa");
-            if !builtin_service && !catalog.providers.contains_key(provider.as_str()) {
+            let in_config = || moco_core::config::load(&app_dir, &std::env::current_dir().unwrap_or_default()).config.providers.contains_key(provider.as_str());
+            // A provider this build knows may be missing only from an older downloaded catalog: fetch a fresh one
+            // rather than waiting for the 24-hour refresh.
+            if !builtin_service && !catalog.providers.contains_key(provider.as_str()) && !in_config() {
+                eprintln!("'{provider}' is not in the model catalog; refreshing it...");
+                match Catalog::refresh(&app_dir, moco_core::catalog::DEFAULT_URL) {
+                    Ok((np, nm)) => {
+                        eprintln!("catalog refreshed: {np} providers, {nm} models");
+                        catalog = Catalog::load(&app_dir);
+                    }
+                    Err(e) => eprintln!("could not refresh the catalog: {e}"),
+                }
+            }
+            if !builtin_service && !catalog.providers.contains_key(provider.as_str()) && !in_config() {
                 eprintln!("note: '{provider}' is not in the model catalog; storing the key anyway (define it under `providers` in moco.jsonc)");
             }
             let key = read_secret(&format!("API key for {provider}: "));
