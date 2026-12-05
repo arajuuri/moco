@@ -472,7 +472,7 @@ impl Engine {
     pub fn effort_info(&self, session: &Session) -> EffortInfo {
         let agent = agent::find(self.agents_of(session), &session.agent);
         let model_ref = self.model_ref_for(session);
-        let (provider_id, model_id) = config::split_model(&model_ref);
+        let (provider_id, model_id) = config::split_model(&model_ref).unwrap_or(("", model_ref.as_str()));
         let levels = self.effort_levels(provider_id, model_id);
         let desired = self.desired_effort(session, agent.as_ref());
         let offered = desired.as_ref().is_some_and(|d| levels.contains(d));
@@ -564,7 +564,7 @@ impl Engine {
     /// The session's current model split into `(provider, model)` and its media capabilities, for the UI.
     pub fn current_media_caps(&self, session: &Session) -> MediaCaps {
         let model_ref = self.model_ref_for(session);
-        let (p, m) = config::split_model(&model_ref);
+        let (p, m) = config::split_model(&model_ref).unwrap_or(("", model_ref.as_str()));
         self.media_caps(p, m)
     }
 
@@ -1367,7 +1367,7 @@ mod tests {
         assert!(sent.contains("add a users migration") && sent.contains("run it against the dev database"), "{sent}");
         assert!(sent.contains("- Update the README") && !sent.contains("Write the migration"), "only open to-dos: {sent}");
         let small = f.engine.small_model_ref(&f.session);
-        assert_eq!(reqs[0].model, config::split_model(&small).1, "the small model");
+        assert_eq!(reqs[0].model, config::split_model(&small).map_or(small.as_str(), |(_, m)| m), "the small model");
         drop(reqs);
         assert!(f.engine.store().usage_totals(&f.session.id).unwrap() != before, "the call's usage is added to the session");
         assert_eq!(f.fake.calls(), 1, "the main conversation saw no extra request");
@@ -1759,6 +1759,22 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(engine.store().messages(&ses.id).unwrap().len(), 1, "only the user message; no empty assistant message");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bare_model_without_provider_prefix_is_rejected() {
+        let dir = std::env::temp_dir().join(crate::id::new_id("moco-eng-baremodel"));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let store = Store::open_memory().unwrap();
+        let ses = store.create_session(dir.join("work").to_str().unwrap(), "build").unwrap();
+        let engine = Engine::with_providers(store, HashMap::new(), EngineConfig::new("claude-sonnet-5-5", dir.join("app")));
+        engine.submit(&ses.id, "hi", Mode::Steer).unwrap();
+        let ui = TestUi::default();
+        match engine.run(&ses.id, &ui, &AtomicBool::new(false), false).unwrap() {
+            RunOutcome::Failed(m) => assert!(m.contains("must be written as provider/model"), "{m}"),
+            other => panic!("{other:?}"),
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

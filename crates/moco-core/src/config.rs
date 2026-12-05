@@ -972,9 +972,10 @@ pub fn resolve_agents_in(cfg: &Config, mode: crate::permission::PermissionMode) 
     agents
 }
 
-/// `provider/model` -> (`provider`, `model`); a bare id defaults to the anthropic provider.
-pub fn split_model(s: &str) -> (&str, &str) {
-    s.split_once('/').unwrap_or(("anthropic", s))
+/// Split `provider/model` into (`provider`, `model`), or `None` if either side is missing.
+pub fn split_model(s: &str) -> Option<(&str, &str)> {
+    let (p, m) = s.split_once('/')?;
+    (!p.is_empty() && !m.is_empty()).then_some((p, m))
 }
 
 #[cfg(test)]
@@ -1591,8 +1592,10 @@ mod tests {
 
     #[test]
     fn model_refs() {
-        assert_eq!(split_model("anthropic/claude-x"), ("anthropic", "claude-x"));
-        assert_eq!(split_model("claude-x"), ("anthropic", "claude-x"));
-        assert_eq!(split_model("openrouter/anthropic/claude-x"), ("openrouter", "anthropic/claude-x"));
+        assert_eq!(split_model("anthropic/claude-x"), Some(("anthropic", "claude-x")));
+        assert_eq!(split_model("claude-x"), None);
+        assert_eq!(split_model("/claude-x"), None);
+        assert_eq!(split_model("openai/"), None);
+        assert_eq!(split_model("openrouter/anthropic/claude-x"), Some(("openrouter", "anthropic/claude-x")));
     }
 }
