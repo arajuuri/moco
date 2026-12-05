@@ -144,9 +144,25 @@ jobs:
               push origin "refs/tags/$TAG"
           fi
           files=("dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256")
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${files[@]}" --clobber
+          notes_file="dist/release-notes.md"
+          awk -v ver="$VERSION" '
+            index($0, "## [" ver "]") == 1 { f=1; next }
+            f && index($0, "## [") == 1 { exit }
+            f { print }
+          ' CHANGELOG.md | sed '/./,$!d' > "$notes_file" || true
+          if [ -s "$notes_file" ]; then
+            printf '\n---\n\nmoco %s for macOS 10.7 (Lion) through 10.14 (Mojave), Intel x86_64. Unpack and put `moco` on your PATH, or build from source with `scripts/install.sh`.\n' "$VERSION" >> "$notes_file"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "${files[@]}" --clobber
+              gh release edit "$TAG" --notes-file "$notes_file"
+            else
+              gh release create "$TAG" "${files[@]}" --verify-tag --title "moco $VERSION" --notes-file "$notes_file"
+            fi
           else
-            gh release create "$TAG" "${files[@]}" --verify-tag --title "moco $VERSION" \
-              --notes "moco $VERSION for macOS 10.7 (Lion) through 10.14 (Mojave), Intel x86_64. Unpack and put \`moco\` on your PATH, or build from source with \`scripts/install.sh\`."
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "${files[@]}" --clobber
+            else
+              gh release create "$TAG" "${files[@]}" --verify-tag --title "moco $VERSION" --generate-notes \
+                --notes "moco $VERSION for macOS 10.7 (Lion) through 10.14 (Mojave), Intel x86_64. Unpack and put \`moco\` on your PATH, or build from source with \`scripts/install.sh\`."
+            fi
           fi
