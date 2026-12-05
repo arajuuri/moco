@@ -235,13 +235,19 @@ impl Catalog {
         Ok(Catalog { providers })
     }
 
-    /// Cached catalog if present and valid (with the built-in providers pinned), else the embedded snapshot.
+    /// Cached catalog if present and valid (with the built-in providers pinned and any the cache lacks added), else the
+    /// embedded snapshot.
     /// Deprecated and non-text-output models are dropped at load time.
     pub fn load(app_dir: &Path) -> Catalog {
         let embedded = Catalog::embedded();
         let mut cat = match std::fs::read_to_string(cache_path(app_dir)).ok().and_then(|t| Catalog::parse(&t).ok()) {
             Some(mut cached) => {
                 cached.pin_builtins(&embedded);
+                // A provider this build knows but the cache does not (the cache is older than the build) would stay
+                // hidden until the next refresh, so it comes from the snapshot.
+                for (id, p) in &embedded.providers {
+                    cached.providers.entry(id.clone()).or_insert_with(|| p.clone());
+                }
                 cached
             }
             None => embedded,
@@ -792,7 +798,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("cache")).unwrap();
         assert!(Catalog::load(&dir).providers.contains_key("anthropic"));
         std::fs::write(cache_path(&dir), r#"{"only":{"npm":"@ai-sdk/openai-compatible","api":"http://x","models":{"m":{"limit":{"context":1}}}}}"#).unwrap();
-        assert_eq!(Catalog::load(&dir).providers.keys().collect::<Vec<_>>(), ["only"]);
+        let loaded = Catalog::load(&dir);
+        assert_eq!(loaded.providers["only"].models.len(), 1, "the cache's own providers are kept");
+        assert_eq!(loaded.providers["anthropic"].models, Catalog::embedded().providers["anthropic"].models, "built-in providers the cache lacks come from the snapshot, e.g. one added after the cache was written");
+        assert!(loaded.providers.contains_key("amazon-bedrock"));
         std::fs::write(cache_path(&dir), "garbage").unwrap();
         assert!(Catalog::load(&dir).providers.contains_key("anthropic"));
         let _ = std::fs::remove_dir_all(dir);
