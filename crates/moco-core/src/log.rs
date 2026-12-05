@@ -147,6 +147,8 @@ struct Patterns {
     secret_flag: regex::Regex,
     mysql_password: regex::Regex,
     url_credentials: regex::Regex,
+    pem_private_key: regex::Regex,
+    known_token: regex::Regex,
 }
 
 fn patterns() -> &'static Patterns {
@@ -171,6 +173,10 @@ fn patterns() -> &'static Patterns {
         mysql_password: regex::Regex::new(r"(?i)(\bmysql\w*\b[^\n;|&]*?\s)-p\S+").unwrap(),
         // `postgres://user:pass@host/db`, `redis://:pass@host`
         url_credentials: regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+@").unwrap(),
+        // PEM-encoded private keys (RSA, EC, OPENSSH, PGP, encrypted, etc.).
+        pem_private_key: regex::Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)").unwrap(),
+        // Well-known provider/service token formats (GitHub, AWS access key IDs, Google API keys, Slack).
+        known_token: regex::Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[0-9A-Za-z-]{10,})\b").unwrap(),
     })
 }
 
@@ -183,16 +189,24 @@ pub fn redact(text: &str) -> String {
         }
     }
     let p = patterns();
+    let out = p.pem_private_key.replace_all(&out, "[redacted]");
     let out = p.header.replace_all(&out, "$1$2[redacted]");
     let out = p.cookie.replace_all(&out, "$1$2[redacted]");
     let out = p.bearer.replace_all(&out, "Bearer [redacted]");
     let out = p.prefixed_key.replace_all(&out, "[redacted]");
+    let out = p.known_token.replace_all(&out, "[redacted]");
     let out = p.url_param.replace_all(&out, "${1}[redacted]");
     let out = p.secret_assignment.replace_all(&out, "$1=[redacted]");
     let out = p.user_flag.replace_all(&out, "$1[redacted]");
     let out = p.secret_flag.replace_all(&out, "$1[redacted]");
     let out = p.mysql_password.replace_all(&out, "${1}-p[redacted]");
     p.url_credentials.replace_all(&out, "${1}[redacted]@").into_owned()
+}
+
+/// True when `text` contains a registered secret, private key, API key, token, or credential pattern.
+/// Used by the permission classifier so commands carrying secrets are never sent to external providers.
+pub fn contains_secrets(text: &str) -> bool {
+    redact(text) != text
 }
 
 // ---------------------------------------------------------------------------------------------------------------

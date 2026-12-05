@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn slash_commands_match_by_prefix_before_substring() {
         let c = c();
-        assert_eq!(labels(&c.items("/"))[..3], ["/agent", "/archive", "/commands"]);
+        assert_eq!(labels(&c.items("/"))[..3], ["/agent", "/archive", "/classifier"]);
         assert_eq!(labels(&c.items("/i"))[0], "/init"); // prefix before substring
         assert_eq!(labels(&c.items("/re"))[..4], ["/redo", "/rename", "/resume", "/review"]);
         assert!(labels(&c.items("/it")).starts_with(&["/exit", "/init"])); // substring

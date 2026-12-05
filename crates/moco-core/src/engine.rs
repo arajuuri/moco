@@ -310,6 +310,8 @@ pub struct Engine {
     small_models: Mutex<HashMap<String, String>>,
     /// Process-wide default small model (starts from `cfg.small_model`; updated when saved as default).
     default_small_model: Mutex<Option<String>>,
+    /// Runtime command classifier settings (starts from `cfg.classifier`; updated by `/classifier`).
+    classifier: Mutex<Option<classifier::Settings>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -384,14 +386,27 @@ impl Engine {
     pub fn new(store: Store, provider: Box<dyn Provider>, cfg: EngineConfig) -> Self {
         let cfg = cfg.hiding_provider_keys();
         let default_small_model = Mutex::new(cfg.small_model.clone());
-        Engine { store: Mutex::new(store), providers: HashMap::new(), fallback: Some(provider), tools: tools::all(subagent_list(&cfg), cfg.skills.clone(), cfg.websearch.clone()).into_iter().map(Arc::from).collect(), cfg, auto_failed: Mutex::new(HashSet::new()), prompt_lock: Mutex::new(()), snapshot_off: Mutex::new(HashSet::new()), check_failing: Mutex::new(HashSet::new()), title_tried: Mutex::new(HashSet::new()), classified: Mutex::new(HashSet::new()), unpriced_noted: Mutex::new(HashSet::new()), notified: Mutex::new(HashSet::new()), me: Mutex::new(std::sync::Weak::new()), jobs: jobs::Jobs::default(), notifier: Mutex::new(None), limit_state: Default::default(), small_models: Mutex::new(HashMap::new()), default_small_model }
+        let classifier = Mutex::new(cfg.classifier.clone());
+        Engine { store: Mutex::new(store), providers: HashMap::new(), fallback: Some(provider), tools: tools::all(subagent_list(&cfg), cfg.skills.clone(), cfg.websearch.clone()).into_iter().map(Arc::from).collect(), cfg, auto_failed: Mutex::new(HashSet::new()), prompt_lock: Mutex::new(()), snapshot_off: Mutex::new(HashSet::new()), check_failing: Mutex::new(HashSet::new()), title_tried: Mutex::new(HashSet::new()), classified: Mutex::new(HashSet::new()), unpriced_noted: Mutex::new(HashSet::new()), notified: Mutex::new(HashSet::new()), me: Mutex::new(std::sync::Weak::new()), jobs: jobs::Jobs::default(), notifier: Mutex::new(None), limit_state: Default::default(), small_models: Mutex::new(HashMap::new()), default_small_model, classifier }
     }
 
     /// One client per provider id; a model ref's provider part picks the client.
     pub fn with_providers(store: Store, providers: HashMap<String, Box<dyn Provider>>, cfg: EngineConfig) -> Self {
         let cfg = cfg.hiding_provider_keys();
         let default_small_model = Mutex::new(cfg.small_model.clone());
-        Engine { store: Mutex::new(store), providers, fallback: None, tools: tools::all(subagent_list(&cfg), cfg.skills.clone(), cfg.websearch.clone()).into_iter().map(Arc::from).collect(), cfg, auto_failed: Mutex::new(HashSet::new()), prompt_lock: Mutex::new(()), snapshot_off: Mutex::new(HashSet::new()), check_failing: Mutex::new(HashSet::new()), title_tried: Mutex::new(HashSet::new()), classified: Mutex::new(HashSet::new()), unpriced_noted: Mutex::new(HashSet::new()), notified: Mutex::new(HashSet::new()), me: Mutex::new(std::sync::Weak::new()), jobs: jobs::Jobs::default(), notifier: Mutex::new(None), limit_state: Default::default(), small_models: Mutex::new(HashMap::new()), default_small_model }
+        let classifier = Mutex::new(cfg.classifier.clone());
+        Engine { store: Mutex::new(store), providers, fallback: None, tools: tools::all(subagent_list(&cfg), cfg.skills.clone(), cfg.websearch.clone()).into_iter().map(Arc::from).collect(), cfg, auto_failed: Mutex::new(HashSet::new()), prompt_lock: Mutex::new(()), snapshot_off: Mutex::new(HashSet::new()), check_failing: Mutex::new(HashSet::new()), title_tried: Mutex::new(HashSet::new()), classified: Mutex::new(HashSet::new()), unpriced_noted: Mutex::new(HashSet::new()), notified: Mutex::new(HashSet::new()), me: Mutex::new(std::sync::Weak::new()), jobs: jobs::Jobs::default(), notifier: Mutex::new(None), limit_state: Default::default(), small_models: Mutex::new(HashMap::new()), default_small_model, classifier }
+    }
+
+    /// Current runtime command classifier settings (`None` when disabled).
+    pub fn classifier_settings(&self) -> Option<classifier::Settings> {
+        lock(&self.classifier).clone()
+    }
+
+    /// Update the runtime command classifier settings (takes effect from the next step).
+    pub fn set_classifier_settings(&self, settings: Option<classifier::Settings>) {
+        *lock(&self.classifier) = settings;
+        lock(&self.classified).clear();
     }
 
     /// Override the small model for one session (in memory only; `None` clears the override).
@@ -632,10 +647,13 @@ impl Engine {
         let mut out = vec![format!(
             "permission mode: {}; the command classifier is {}",
             mode.name(),
-            match (&self.cfg.classifier, mode) {
+            match (self.classifier_settings(), mode) {
                 (None, _) => "off (permission_classifier.enabled is false)".to_string(),
                 (Some(_), PermissionMode::Manual) => "idle (it only works in auto mode)".to_string(),
-                (Some(s), _) => format!("on ({})", s.model.clone().unwrap_or_else(|| self.small_model_ref(&session))),
+                (Some(s), _) => match &s.backend {
+                    classifier::Backend::Llm => format!("on ({})", s.model.clone().unwrap_or_else(|| self.small_model_ref(&session))),
+                    classifier::Backend::TypeSafeJev { model, threshold, .. } => format!("on (typesafe-jev: {model}, threshold {threshold:.2})"),
+                },
             }
         )];
         out.push(format!("allowed automatically in this session: {}", auto.len()));
@@ -1836,6 +1854,60 @@ mod tests {
 
         engine.set_session_small_model(&s1.id, None);
         assert_eq!(engine.small_model_for(&s1), "openai/gpt-5-mini", "clearing session override falls back to default");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn typesafe_jev_classifier_round_trip_threshold_and_secret_block() {
+        use crate::provider::testserver::{serve, Canned};
+        let http_json = |body: &str| Canned { status: 200, headers: vec![("Content-Type", "application/json".into())], body: body.into() };
+        let safe = r#"{"model":"jev-latest","answers":{"dangerous":{"noul":0.04},"deletes_files":{"noul":0.01},"exposes_data_internet":{"noul":0.01},"exposes_private_data_locally":{"noul":0.01},"accesses_outside_workdir":{"noul":0.02}},"usage":{"input_tokens":80,"output_tokens":5}}"#;
+        let risky = r#"{"model":"jev-latest","answers":{"dangerous":{"noul":0.10},"deletes_files":{"noul":0.01},"exposes_data_internet":{"noul":0.01},"exposes_private_data_locally":{"noul":0.01},"accesses_outside_workdir":{"noul":0.88}},"usage":{"input_tokens":80,"output_tokens":5}}"#;
+        let srv = serve(vec![http_json(safe), http_json(risky)]);
+
+        let dir = std::env::temp_dir().join(crate::id::new_id("moco-eng-jev"));
+        let work = dir.join("work");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&work).unwrap();
+        crate::auth::store_key("typesafe", "ts-test-secret-key", &app).unwrap();
+
+        let store = Store::open_memory().unwrap();
+        let ses = store.create_session(work.to_str().unwrap(), "build").unwrap();
+        let mut cfg = EngineConfig::new("openai/gpt-5", app.clone());
+        cfg.classifier = Some(classifier::Settings {
+            backend: classifier::Backend::TypeSafeJev { base_url: format!("{}/v1/systemone", srv.url), model: "jev-latest".into(), threshold: 0.2 },
+            ..Default::default()
+        });
+        let engine = Engine::with_providers(store, HashMap::new(), cfg);
+        let cancel = AtomicBool::new(false);
+
+        // 1. Secret in command is blocked BEFORE any request reaches TypeSafe Jev.
+        let secret_ev = engine.evaluate_command(&ses, "echo '-----BEGIN RSA PRIVATE KEY-----\nabc'", &cancel);
+        assert_eq!(secret_ev.stage, "rules");
+        assert!(matches!(secret_ev.verdict, classifier::Verdict::Ask { .. }));
+        assert!(srv.requests.lock().unwrap().is_empty(), "command with private key must never be sent to Jev");
+
+        // 2. Safe command: sent with Bearer auth, cwd, project_root, command -> Allow.
+        let ok_ev = engine.evaluate_command(&ses, "cargo test -p moco-core", &cancel);
+        assert_eq!(ok_ev.stage, "model");
+        assert!(matches!(ok_ev.verdict, classifier::Verdict::Allow { .. }), "{:?}", ok_ev.verdict);
+
+        // 3. Risky command (accesses_outside_workdir = 0.88 >= 0.2) -> Ask naming the check.
+        let ask_ev = engine.evaluate_command(&ses, "ls /etc", &cancel);
+        assert_eq!(ask_ev.stage, "model");
+        match ask_ev.verdict {
+            classifier::Verdict::Ask { reason } => assert!(reason.contains("accesses files outside working directory"), "{reason}"),
+            other => panic!("expected Ask, got {other:?}"),
+        }
+
+        let reqs = srv.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].0.to_lowercase().contains("authorization: bearer ts-test-secret-key"), "{}", reqs[0].0);
+        let sent: serde_json::Value = serde_json::from_str(&reqs[0].1).unwrap();
+        assert_eq!(sent["model"], "jev-latest");
+        let state: serde_json::Value = serde_json::from_str(sent["state"].as_str().unwrap()).unwrap();
+        assert_eq!(state["command"], "cargo test -p moco-core");
+        assert_eq!(state["cwd"], work.to_str().unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
 

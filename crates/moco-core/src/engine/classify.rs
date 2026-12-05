@@ -10,7 +10,7 @@ use std::time::Instant;
 pub(super) struct ClassifyCtx<'a> {
     pub engine: &'a Engine,
     pub session: &'a Session,
-    pub settings: &'a Settings,
+    pub settings: Settings,
     pub cancel: &'a AtomicBool,
 }
 
@@ -47,8 +47,8 @@ impl Engine {
         if classifier::skip_classifier(command, &parsed) {
             return Evaluation { stage: "rules", verdict: Verdict::Ask { reason: "opaque, or on the never-classify list".into() } };
         }
-        let Some(settings) = &self.cfg.classifier else { return Evaluation { stage: "off", verdict: Verdict::Ask { reason: "the classifier is off".into() } } };
-        Evaluation { stage: "model", verdict: self.classify_command(session, command, &parsed, settings, &NullUi, cancel) }
+        let Some(settings) = self.classifier_settings() else { return Evaluation { stage: "off", verdict: Verdict::Ask { reason: "the classifier is off".into() } } };
+        Evaluation { stage: "model", verdict: self.classify_command(session, command, &parsed, &settings, &NullUi, cancel) }
     }
 
     /// The model for small background jobs: per-session override, else `small_model`, else the session's own model.
@@ -67,9 +67,16 @@ impl Engine {
         let commands: Vec<String> = parsed.commands.iter().map(|c| c.text.clone()).collect();
         let key = format!("{}\u{0}{}\u{0}{}", session.id, session.directory, if commands.is_empty() { command.trim().to_string() } else { commands.join(" ; ") });
         let shown = classifier::sanitize(command, 200);
+        if crate::log::contains_secrets(command) {
+            crate::log_info!("classifier", "session={} decision=ask reason=command contains secrets command={shown}", session.id);
+            return Verdict::Ask { reason: "command appears to contain credentials or private keys (not sent to classifier)".into() };
+        }
         if self.classified.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
             crate::log_info!("classifier", "session={} decision=allow cached=true command={shown}", session.id);
             return Verdict::Allow { risk: "allowed earlier".into(), reason: String::new() };
+        }
+        if let classifier::Backend::TypeSafeJev { base_url, model, threshold } = &settings.backend {
+            return self.classify_with_jev(session, command, &commands, &key, &shown, base_url, model, *threshold, settings.timeout, cancel);
         }
         let model_ref = settings.model.clone().unwrap_or_else(|| self.small_model_ref(session));
         let (provider_id, model_id) = match config::split_model(&model_ref) {
@@ -147,6 +154,98 @@ impl Engine {
             self.store().record_auto_allow(&session.id, command, risk, reason, &model_ref).log_err("store", "recording an automatic allow");
         }
         verdict
+    }
+
+    /// Classify a command using TypeSafe Jev (`POST /v1/systemone`) with Noul probability thresholds.
+    #[allow(clippy::too_many_arguments)]
+    fn classify_with_jev(
+        &self,
+        session: &Session,
+        command: &str,
+        commands: &[String],
+        cache_key: &str,
+        shown: &str,
+        base_url: &str,
+        model: &str,
+        threshold: f64,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Verdict {
+        let Some(api_key) = classifier::load_jev_key(&self.cfg.app_dir) else {
+            crate::log_info!("classifier", "session={} decision=ask backend=typesafe-jev model={model} reason=no api key command={shown}", session.id);
+            return Verdict::Ask { reason: "TypeSafe Jev API key not configured (set TYPESAFE_API_KEY or run `moco auth typesafe`)".into() };
+        };
+        crate::log::add_secret(&api_key);
+        let root = project_root_of(std::path::Path::new(&session.directory));
+        let body = classifier::jev_request_body(model, command, commands, &session.directory, &root.to_string_lossy());
+        let started = Instant::now();
+        let reply = match self.call_jev(base_url, &api_key, body, timeout, cancel) {
+            Ok(v) => v,
+            Err(CallError::Interrupted) => {
+                crate::log_debug!("classifier", "session={} backend=typesafe-jev interrupted after {} ms command={shown}", session.id, started.elapsed().as_millis());
+                return Verdict::Ask { reason: String::new() };
+            }
+            Err(CallError::Failed(why)) => {
+                crate::log_info!("classifier", "session={} decision=ask backend=typesafe-jev model={model} ms={} reason={why} command={shown}", session.id, started.elapsed().as_millis());
+                return Verdict::Ask { reason: "TypeSafe Jev did not answer in time".into() };
+            }
+        };
+        let ms = started.elapsed().as_millis();
+        let outcome = classifier::parse_jev_reply(&reply, threshold);
+        if outcome.usage != Usage::default() {
+            self.store().add_classifier_usage(&session.id, 0.0, &outcome.usage).log_err("store", "recording classifier usage");
+        }
+        let scores: Vec<String> = outcome.scores.iter().map(|(k, p)| format!("{k}={p:.2}")).collect();
+        let (decision, why) = match &outcome.verdict {
+            Verdict::Allow { reason, .. } => ("allow", reason.as_str()),
+            Verdict::Ask { reason } => ("ask", reason.as_str()),
+        };
+        crate::log_info!(
+            "classifier",
+            "session={} decision={decision} backend=typesafe-jev model={model} threshold={threshold:.2} ms={ms} scores=[{}] reason={why} command={shown}",
+            session.id,
+            scores.join(" ")
+        );
+        if let Verdict::Allow { risk, reason } = &outcome.verdict {
+            self.classified.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.to_string());
+            self.store().record_auto_allow(&session.id, command, risk, reason, &format!("typesafe/{model}")).log_err("store", "recording an automatic allow");
+        }
+        outcome.verdict
+    }
+
+    /// POST a JSON request to TypeSafe Jev with timeout and cancellation support.
+    fn call_jev(&self, url: &str, api_key: &str, body: serde_json::Value, timeout: Duration, cancel: &AtomicBool) -> Result<serde_json::Value, CallError> {
+        let url = url.to_string();
+        let auth = format!("Bearer {api_key}");
+        let payload = body.to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+            let res = agent
+                .post(&url)
+                .set("Authorization", &auth)
+                .set("Content-Type", "application/json")
+                .send_string(&payload)
+                .map_err(|e| CallError::Failed(format!("http error: {e}")))
+                .and_then(|resp| resp.into_string().map_err(|e| CallError::Failed(format!("read error: {e}"))))
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).map_err(|e| CallError::Failed(format!("invalid json: {e}"))));
+            let _ = tx.send(res);
+        });
+        let end = Instant::now() + timeout;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(r) => return r,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(CallError::Failed("the TypeSafe Jev thread ended without an answer".into())),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(CallError::Interrupted);
+                    }
+                    if Instant::now() >= end {
+                        return Err(CallError::Failed(format!("no answer within {} ms", timeout.as_millis())));
+                    }
+                }
+            }
+        }
     }
 
     /// One non-streaming call with a time limit. When the engine is shared the call runs on its own thread, so a

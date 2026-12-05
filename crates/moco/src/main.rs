@@ -664,7 +664,8 @@ fn main() {
         Some("auth") => {
             let Some(provider) = raw.get(1) else { die("usage: moco auth <provider>   (reads the key from stdin)") };
             let catalog = Catalog::load(&app_dir);
-            if !catalog.providers.contains_key(provider.as_str()) {
+            let builtin_service = matches!(provider.as_str(), "typesafe" | "brave" | "tavily" | "exa");
+            if !builtin_service && !catalog.providers.contains_key(provider.as_str()) {
                 eprintln!("note: '{provider}' is not in the model catalog; storing the key anyway (define it under `providers` in moco.jsonc)");
             }
             let key = read_secret(&format!("API key for {provider}: "));
@@ -1246,6 +1247,13 @@ fn main() {
                     Err(e) => eprintln!("{RED}{e}{RESET}"),
                 }
             }
+            l if l == "/classifier" || l.starts_with("/classifier ") => {
+                let arg = l.trim_start_matches("/classifier").trim();
+                match tui::apply_classifier_cmd(&engine, &app_dir, arg) {
+                    Ok(msg) => println!("{DIM}{msg}{RESET}"),
+                    Err(e) => eprintln!("{e}"),
+                }
+            }
             l if l == "/permissions" || l.starts_with("/permissions ") => {
                 let args = l.trim_start_matches("/permissions").trim();
                 let r = if args.is_empty() { engine.permissions_report(&session.id).map_err(|e| e.to_string()) } else { engine.manage_saved_permissions(&session.id, args).map_err(|e| e.to_string()) };
@@ -1335,7 +1343,7 @@ fn main() {
                 }
             }
             "/help" => println!(
-                "/model [FILTER|PROVIDER/MODEL]  show, search or switch the model for this session\n/model default [PROVIDER/MODEL] save the current or named model as the default\n/model small [default] [P/M]    show, switch or save the small model (titles, suggestions, classifier)\n/agent <id>                     switch agent\n/mode [manual|auto]             ask before acting (manual, the default) or run tools without asking (auto)\n/effort [level|default]          reasoning effort for models that offer levels\n/compact                        summarize older messages to free up context\n/sessions [all|archived]       list sessions (/resume <n|id> to continue one)\n/rename <title>                 name this session\n/fork [N]                       copy this conversation into a new session\n/archive [n|id]                 hide a session from the list (/unarchive to restore)\n/undo, /redo                    undo the last turn's file changes and messages, or bring them back\n/diff                           changes in the working tree since this session started\n/new                            start a new session\n/jobs                           background commands and subagents (output <id>, kill <id>)\n/permissions                    what the classifier allowed automatically, and the saved always-allow rules\n/permissions remove <n>|clear   forget one saved always-allow rule (or <action> <pattern>), or all of them\n!<command>                      run a shell command yourself; the assistant is told\n/skills, /commands, /mcp       list skills, custom slash commands (also MCP prompts) and MCP servers (@name mentions a skill, agent or file)\n/exit                           quit (Ctrl-C interrupts a running turn)"
+                "/model [FILTER|PROVIDER/MODEL]  show, search or switch the model for this session\n/model default [PROVIDER/MODEL] save the current or named model as the default\n/model small [default] [P/M]    show, switch or save the small model (titles, suggestions, classifier)\n/agent <id>                     switch agent\n/mode [manual|auto]             ask before acting (manual, the default) or run tools without asking (auto)\n/effort [level|default]          reasoning effort for models that offer levels\n/compact                        summarize older messages to free up context\n/sessions [all|archived]       list sessions (/resume <n|id> to continue one)\n/rename <title>                 name this session\n/fork [N]                       copy this conversation into a new session\n/archive [n|id]                 hide a session from the list (/unarchive to restore)\n/undo, /redo                    undo the last turn's file changes and messages, or bring them back\n/diff                           changes in the working tree since this session started\n/new                            start a new session\n/jobs                           background commands and subagents (output <id>, kill <id>)\n/permissions                    what the classifier allowed automatically, and the saved always-allow rules\n/permissions remove <n>|clear   forget one saved always-allow rule (or <action> <pattern>), or all of them\n/classifier [typesafe-jev [T]|llm|threshold T|off]  configure the auto-mode command classifier\n!<command>                      run a shell command yourself; the assistant is told\n/skills, /commands, /mcp       list skills, custom slash commands (also MCP prompts) and MCP servers (@name mentions a skill, agent or file)\n/exit                           quit (Ctrl-C interrupts a running turn)"
             ),
             l if l == "/sessions" || l.starts_with("/sessions ") => {
                 let which = l.trim_start_matches("/sessions").trim();

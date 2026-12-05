@@ -77,6 +77,8 @@ pub enum PickKind {
     Theme,
     /// Reasoning levels of the current model.
     Effort,
+    /// Command classifier backend / threshold.
+    Classifier,
 }
 
 /// A prompt that was sent while a turn was running and has not been delivered yet.
