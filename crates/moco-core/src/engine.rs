@@ -1907,7 +1907,7 @@ mod tests {
         assert_eq!(sent["model"], "jev-latest");
         let state: serde_json::Value = serde_json::from_str(sent["state"].as_str().unwrap()).unwrap();
         assert_eq!(state["command"], "cargo test -p moco-core");
-        assert_eq!(state["cwd"], work.to_str().unwrap());
+        assert_eq!(state["cwd"], ses.directory);
         let _ = std::fs::remove_dir_all(dir);
     }
 
