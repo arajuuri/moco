@@ -978,6 +978,173 @@ pub fn split_model(s: &str) -> Option<(&str, &str)> {
     (!p.is_empty() && !m.is_empty()).then_some((p, m))
 }
 
+/// Persist `"model"` in the user's config file (`<app_dir>/config/moco.jsonc`, or existing `moco.json`),
+/// preserving other settings and JSONC comments. Never touches project configs.
+pub fn save_default_model(app_dir: &Path, model: &str) -> Result<PathBuf, String> {
+    if split_model(model).is_none() {
+        return Err(format!("model '{model}' must be written as provider/model"));
+    }
+    let dir = app_dir.join("config");
+    let jsonc = dir.join("moco.jsonc");
+    let json = dir.join("moco.json");
+    let path = if jsonc.exists() {
+        jsonc
+    } else if json.exists() {
+        json
+    } else {
+        jsonc
+    };
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let updated = set_top_level_string(&existing, "model", model).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::auth::write_private(&path, updated.as_bytes()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Update or insert a top-level string field `key` in a JSONC object while keeping comments and other keys intact.
+fn set_top_level_string(src: &str, key: &str, value: &str) -> Result<String, String> {
+    let key_json = serde_json::to_string(key).map_err(|e| e.to_string())?;
+    let val_json = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    if src.trim().is_empty() {
+        return Ok(format!("{{\n  {key_json}: {val_json}\n}}\n"));
+    }
+    let parsed: Value = serde_json::from_str(&strip_jsonc(src)).map_err(|e| format!("not valid JSONC: {e}"))?;
+    if !parsed.is_object() {
+        return Err("top-level value must be a JSON object".into());
+    }
+    let b = src.as_bytes();
+    let len = b.len();
+
+    let skip_ws_comments = |mut i: usize| -> usize {
+        while i < len {
+            match b[i] {
+                b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                b'/' if i + 1 < len && b[i + 1] == b'/' => {
+                    i += 2;
+                    while i < len && b[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                    i += 2;
+                    while i + 1 < len && !(b[i] == b'*' && b[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(len);
+                }
+                _ => break,
+            }
+        }
+        i
+    };
+
+    let scan_string = |start: usize| -> Option<usize> {
+        if start >= len || b[start] != b'"' {
+            return None;
+        }
+        let mut i = start + 1;
+        while i < len {
+            match b[i] {
+                b'\\' => i += 2,
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    };
+
+    let scan_value = |start: usize| -> Option<usize> {
+        if start >= len {
+            return None;
+        }
+        match b[start] {
+            b'"' => scan_string(start),
+            b'{' | b'[' => {
+                let mut i = start;
+                let mut d = 0usize;
+                while i < len {
+                    i = skip_ws_comments(i);
+                    if i >= len {
+                        break;
+                    }
+                    match b[i] {
+                        b'"' => i = scan_string(i)?,
+                        b'{' | b'[' => {
+                            d += 1;
+                            i += 1;
+                        }
+                        b'}' | b']' => {
+                            d -= 1;
+                            i += 1;
+                            if d == 0 {
+                                return Some(i);
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                None
+            }
+            _ => {
+                let mut i = start;
+                while i < len && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n' | b'/') {
+                    i += 1;
+                }
+                (i > start).then_some(i)
+            }
+        }
+    };
+
+    let root_open = skip_ws_comments(0);
+    if root_open >= len || b[root_open] != b'{' {
+        return Err("top-level value must be a JSON object".into());
+    }
+
+    // Walk top-level key/value pairs inside the root object.
+    let mut i = skip_ws_comments(root_open + 1);
+    let mut has_entries = false;
+    let mut replace_span: Option<(usize, usize)> = None;
+    while i < len && b[i] != b'}' {
+        if b[i] == b',' {
+            i = skip_ws_comments(i + 1);
+            continue;
+        }
+        let k_end = scan_string(i).ok_or_else(|| "could not parse object key".to_string())?;
+        let k_decoded: String = serde_json::from_str(&src[i..k_end]).map_err(|e| e.to_string())?;
+        has_entries = true;
+        i = skip_ws_comments(k_end);
+        if i >= len || b[i] != b':' {
+            return Err("expected ':' after object key".into());
+        }
+        let v_start = skip_ws_comments(i + 1);
+        let v_end = scan_value(v_start).ok_or_else(|| "could not parse object value".to_string())?;
+        if k_decoded == key {
+            replace_span = Some((v_start, v_end));
+        }
+        i = skip_ws_comments(v_end);
+        if i < len && b[i] == b',' {
+            i = skip_ws_comments(i + 1);
+        }
+    }
+
+    let updated = if let Some((vs, ve)) = replace_span {
+        format!("{}{val_json}{}", &src[..vs], &src[ve..])
+    } else if has_entries {
+        format!("{}\n  {key_json}: {val_json},{}", &src[..=root_open], &src[root_open + 1..])
+    } else {
+        format!("{}\n  {key_json}: {val_json}\n{}", &src[..=root_open], &src[root_open + 1..])
+    };
+
+    let check: Value = serde_json::from_str(&strip_jsonc(&updated)).map_err(|e| format!("updated config is invalid JSONC: {e}"))?;
+    if check.get(key).and_then(Value::as_str) != Some(value) {
+        return Err("failed to verify updated config".into());
+    }
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1597,5 +1764,56 @@ mod tests {
         assert_eq!(split_model("/claude-x"), None);
         assert_eq!(split_model("openai/"), None);
         assert_eq!(split_model("openrouter/anthropic/claude-x"), Some(("openrouter", "anthropic/claude-x")));
+    }
+
+    #[test]
+    fn save_default_model_creates_and_updates_jsonc_preserving_comments_and_other_keys() {
+        let app = tmp();
+        // 1. Creates config/moco.jsonc when none exists.
+        let p = save_default_model(&app, "openai/gpt-5").unwrap();
+        assert_eq!(p, app.join("config/moco.jsonc"));
+        assert_eq!(load(&app, &app).config.model.as_deref(), Some("openai/gpt-5"));
+
+        // 2. Updates existing moco.jsonc while keeping comments, nested "model" keys, and other fields.
+        let original = "{\n  // user comment\n  \"permission_classifier\": { \"model\": \"google/gemini-3.8-flash\" },\n  \"model\": \"openai/gpt-5\", // inline\n  \"effort\": \"high\",\n}\n";
+        std::fs::write(&p, original).unwrap();
+        save_default_model(&app, "google/gemini-3.8-pro").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("// user comment"), "{text}");
+        assert!(text.contains("// inline"), "{text}");
+        assert!(text.contains("\"permission_classifier\": { \"model\": \"google/gemini-3.8-flash\" }"), "{text}");
+        let cfg = load(&app, &app).config;
+        assert_eq!(cfg.model.as_deref(), Some("google/gemini-3.8-pro"));
+        assert_eq!(cfg.effort.as_deref(), Some("high"));
+
+        // 3. Inserts "model" when absent from a commented JSONC object.
+        std::fs::write(&p, "{\n  // keep me\n  \"effort\": \"low\"\n}\n").unwrap();
+        save_default_model(&app, "ollama/qwen3-coder").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("// keep me"), "{text}");
+        let cfg = load(&app, &app).config;
+        assert_eq!(cfg.model.as_deref(), Some("ollama/qwen3-coder"));
+        assert_eq!(cfg.effort.as_deref(), Some("low"));
+
+        // 4. Works on an empty object {} and rejects invalid JSONC or bare model names.
+        std::fs::write(&p, "{}\n").unwrap();
+        save_default_model(&app, "openai/gpt-5").unwrap();
+        assert_eq!(load(&app, &app).config.model.as_deref(), Some("openai/gpt-5"));
+
+        std::fs::write(&p, "{ broken").unwrap();
+        assert!(save_default_model(&app, "openai/gpt-5").is_err());
+        assert!(save_default_model(&app, "gpt-5").is_err());
+
+        // 5. Uses existing moco.json when moco.jsonc does not exist.
+        std::fs::remove_file(&p).unwrap();
+        let json_path = app.join("config/moco.json");
+        std::fs::write(&json_path, r#"{"effort": "medium"}"#).unwrap();
+        let saved = save_default_model(&app, "google/gemini-3.8-flash").unwrap();
+        assert_eq!(saved, json_path);
+        let cfg = load(&app, &app).config;
+        assert_eq!(cfg.model.as_deref(), Some("google/gemini-3.8-flash"));
+        assert_eq!(cfg.effort.as_deref(), Some("medium"));
+
+        let _ = std::fs::remove_dir_all(app);
     }
 }
