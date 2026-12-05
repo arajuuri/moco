@@ -231,6 +231,8 @@ pub enum Action {
     Suggest { turn: u64 },
     /// An entry was chosen in a picker.
     Picked { kind: PickKind, value: String },
+    /// Ctrl-S on an entry of the model picker: choose it and save as default.
+    PickedDefault { kind: PickKind, value: String },
     /// Ctrl-D on an entry of a queue or job picker.
     Dropped { kind: PickKind, value: String },
     /// A prompt typed while a turn runs: steer it into the turn, or queue it for after.
@@ -1226,6 +1228,14 @@ impl App {
                 p.filter.clear();
                 p.sel = 0;
             }
+            KeyCode::Char('s') if ctrl && matches!(p.kind, PickKind::Model) => {
+                let vis = p.visible();
+                if let Some(&i) = vis.get(p.sel) {
+                    let (kind, value) = (p.kind, p.items[i].value.clone());
+                    self.picker = None;
+                    return Action::PickedDefault { kind, value };
+                }
+            }
             KeyCode::Char('d') if ctrl && matches!(p.kind, PickKind::Queue | PickKind::Job) => {
                 let vis = p.visible();
                 if let Some(&i) = vis.get(p.sel) {
@@ -1776,7 +1786,11 @@ impl App {
                 let line = clip_width(&line, inner_w);
                 v.push(if sel { fill(vec![Span::styled(line, t.bar_hi)], inner_w, t.bar_hi) } else { Line::from(vec![Span::styled(clip_width(&format!(" {} {label}{pad}", " "), inner_w), t.text), Span::styled(clip_width(&format!("  {}", it.detail), inner_w.saturating_sub(label_w + 4)), t.dim)]) });
             }
-            let title = Line::from(vec![Span::styled(format!(" {} {} ", p.title, g.sep), t.accent.add_modifier(Modifier::BOLD)), Span::styled(format!("{} ", vis.len()), t.dim)]);
+            let mut title_spans = vec![Span::styled(format!(" {} {} ", p.title, g.sep), t.accent.add_modifier(Modifier::BOLD)), Span::styled(format!("{} ", vis.len()), t.dim)];
+            if p.kind == PickKind::Model {
+                title_spans.push(Span::styled(format!("{} Enter session {} Ctrl-S default ", g.sep, g.sep), t.dim));
+            }
+            let title = Line::from(title_spans);
             return Some((title, v, cursor, t.accent));
         }
         None
@@ -2753,7 +2767,15 @@ mod tests {
         press(&mut a, KeyCode::Up);
         assert_eq!(a.picker.as_ref().unwrap().sel, 29);
         assert!(screen(&mut a, 60, 20).join("\n").contains("item29"));
+        // Ctrl-S in a non-model picker does nothing.
+        assert_eq!(a.update(ctrl('s')), Action::None);
+        assert!(a.picker.is_some());
         assert_eq!(press(&mut a, KeyCode::Enter), Action::Picked { kind: PickKind::Command, value: "v-item29".into() });
+        // Ctrl-S in the model picker emits PickedDefault and closes the picker; Enter stays session-only.
+        a.open_picker(Picker::new(PickKind::Model, "model: Enter for this session, Ctrl-S to set default", items(&["openai/gpt-5", "google/gemini-3.8-pro"]), ""));
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.update(ctrl('s')), Action::PickedDefault { kind: PickKind::Model, value: "v-google/gemini-3.8-pro".into() });
+        assert!(a.picker.is_none());
         // Ctrl-P opens the palette from the composer.
         assert_eq!(a.update(key(KeyCode::Char('p'), KeyModifiers::CONTROL)), Action::Palette);
     }

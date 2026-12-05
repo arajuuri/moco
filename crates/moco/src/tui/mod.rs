@@ -444,6 +444,11 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
                             }
                             Err(e) => app.rows.push(app::Row::Error(e)),
                         },
+                        Action::PickedDefault { kind: app::PickKind::Model, value } => {
+                            builtin::choose_default_model(&host, &sid, &mut app, &value, "");
+                            refresh_status(&mut app, &sid);
+                        }
+                        Action::PickedDefault { .. } => {}
                         Action::Dropped { kind, value } => match kind {
                             app::PickKind::Queue => {
                                 let cancelled = engine.store().cancel_inbox(&value);

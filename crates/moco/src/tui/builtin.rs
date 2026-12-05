@@ -92,6 +92,21 @@ pub fn choose_model(engine: &Engine, sid: &str, app: &mut App, model: &str, note
     }
 }
 
+/// Choose the model for the session and save it as the user's default in `moco.json[c]`.
+pub fn choose_default_model(host: &Host, sid: &str, app: &mut App, model: &str, note: &str) {
+    let r = host.engine.store.lock().unwrap().set_model(sid, Some(model));
+    if !stored_ok(app, "the model choice", r) {
+        return;
+    }
+    match moco_core::config::save_default_model(&host.app_dir, model) {
+        Ok(path) => app.push_info(format!("default model: {model} (saved to {}){note}", crate::tilde(&path.display().to_string()))),
+        Err(e) => {
+            app.push_info(format!("model: {model}{note} (this session only)"));
+            err(app, format!("could not save default model: {e}"));
+        }
+    }
+}
+
 /// Choose the reasoning effort (`None` = the provider's default) and report it.
 pub fn choose_effort(engine: &Engine, sid: &str, app: &mut App, level: Option<&str>) {
     let r = engine.store.lock().unwrap().set_variant(sid, level);
@@ -181,7 +196,20 @@ pub fn run(host: &Host, app: &mut App, sid: &str, agent: &str, name: &str, args:
         "model" => {
             let connected = engine.connected_providers();
             let current = engine.store.lock().unwrap().session(sid).ok().flatten().map(|s| engine.model_ref_for(&s)).unwrap_or_default();
-            if let Some((pid, _)) = args.split_once('/').filter(|(p, _)| connected.iter().any(|c| c == p) && !args.contains(' ')) {
+            if args == "default" || args.starts_with("default ") {
+                let target = args.strip_prefix("default").unwrap().trim();
+                let target = if target.is_empty() { current.as_str() } else { target };
+                if let Some((pid, mid)) = moco_core::config::split_model(target) {
+                    if connected.iter().any(|c| c == pid) {
+                        let known = engine.catalog().model(pid, mid).is_some();
+                        choose_default_model(host, sid, app, target, if known { "" } else { " (not in the catalog: no price or context limit)" });
+                    } else {
+                        err(app, format!("provider '{pid}' is not connected; run `moco auth {pid}`"));
+                    }
+                } else {
+                    err(app, format!("model '{target}' must be written as provider/model (see `moco models`)"));
+                }
+            } else if let Some((pid, _)) = args.split_once('/').filter(|(p, _)| connected.iter().any(|c| c == p) && !args.contains(' ')) {
                 let known = engine.catalog().model(pid, &args[pid.len() + 1..]).is_some();
                 choose_model(engine, sid, app, args, if known { "" } else { " (not in the catalog: no price or context limit)" });
             } else {
