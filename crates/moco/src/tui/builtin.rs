@@ -107,6 +107,27 @@ pub fn choose_default_model(host: &Host, sid: &str, app: &mut App, model: &str, 
     }
 }
 
+/// Choose the small model for this session only and report it.
+pub fn choose_small_model(engine: &Engine, sid: &str, app: &mut App, model: &str, note: &str) {
+    engine.set_session_small_model(sid, Some(model));
+    app.push_info(format!("small model: {model}{note}"));
+}
+
+/// Choose the small model for this session and save it as `"small_model"` in the user config.
+pub fn choose_default_small_model(host: &Host, sid: &str, app: &mut App, model: &str, note: &str) {
+    host.engine.set_session_small_model(sid, Some(model));
+    match moco_core::config::save_small_model(&host.app_dir, model) {
+        Ok(path) => {
+            host.engine.set_default_small_model(Some(model));
+            app.push_info(format!("default small model: {model} (saved to {}){note}", crate::tilde(&path.display().to_string())));
+        }
+        Err(e) => {
+            app.push_info(format!("small model: {model}{note} (this session only)"));
+            err(app, format!("could not save default small model: {e}"));
+        }
+    }
+}
+
 /// Choose the reasoning effort (`None` = the provider's default) and report it.
 pub fn choose_effort(engine: &Engine, sid: &str, app: &mut App, level: Option<&str>) {
     let r = engine.store.lock().unwrap().set_variant(sid, level);
@@ -195,8 +216,39 @@ pub fn run(host: &Host, app: &mut App, sid: &str, agent: &str, name: &str, args:
     match name {
         "model" => {
             let connected = engine.connected_providers();
-            let current = engine.store.lock().unwrap().session(sid).ok().flatten().map(|s| engine.model_ref_for(&s)).unwrap_or_default();
-            if args == "default" || args.starts_with("default ") {
+            let sess = engine.store.lock().unwrap().session(sid).ok().flatten();
+            let current = sess.as_ref().map(|s| engine.model_ref_for(s)).unwrap_or_default();
+            if args == "small" || args.starts_with("small ") {
+                let rest = args.strip_prefix("small").unwrap().trim();
+                let current_small = sess.as_ref().map(|s| engine.small_model_for(s)).unwrap_or_else(|| current.clone());
+                if rest == "default" || rest.starts_with("default ") {
+                    let target = rest.strip_prefix("default").unwrap().trim();
+                    let target = if target.is_empty() { current_small.as_str() } else { target };
+                    if let Some((pid, mid)) = moco_core::config::split_model(target) {
+                        if connected.iter().any(|c| c == pid) {
+                            let known = engine.catalog().model(pid, mid).is_some();
+                            choose_default_small_model(host, sid, app, target, if known { "" } else { " (not in the catalog: no price or context limit)" });
+                        } else {
+                            err(app, format!("provider '{pid}' is not connected; run `moco auth {pid}`"));
+                        }
+                    } else {
+                        err(app, format!("model '{target}' must be written as provider/model (see `moco models`)"));
+                    }
+                } else if rest == "clear" {
+                    engine.set_session_small_model(sid, None);
+                    app.push_info("small model: reset to default");
+                } else if let Some((pid, mid)) = moco_core::config::split_model(rest).filter(|(p, _)| connected.iter().any(|c| c == p) && !rest.contains(' ')) {
+                    let known = engine.catalog().model(pid, mid).is_some();
+                    choose_small_model(engine, sid, app, rest, if known { "" } else { " (not in the catalog: no price or context limit)" });
+                } else {
+                    let items = model_items(host, &current_small);
+                    if items.is_empty() {
+                        err(app, "no connected provider: set an API key variable or run `moco auth <provider>`");
+                    } else {
+                        app.open_picker(Picker::new(PickKind::SmallModel, "small model", items, rest));
+                    }
+                }
+            } else if args == "default" || args.starts_with("default ") {
                 let target = args.strip_prefix("default").unwrap().trim();
                 let target = if target.is_empty() { current.as_str() } else { target };
                 if let Some((pid, mid)) = moco_core::config::split_model(target) {

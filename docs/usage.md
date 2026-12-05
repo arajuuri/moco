@@ -55,6 +55,7 @@ xattr -d com.apple.quarantine ./moco
 |---|---|
 | `/model [filter \| provider/model]` | Show, search or switch the model for this session (in the full-screen picker, `Enter` switches for this session and `Ctrl-S` saves as default) |
 | `/model default [provider/model]` | Save the current (or named) model as the default in your user config (`moco.jsonc`) |
+| `/model small [default] [provider/model]` | Show, pick or switch the `small_model` for this session (`default` or `Ctrl-S` in the picker saves it in `moco.jsonc`; `clear` resets) |
 | `/agent <id>` | Switch agent |
 | `/mode [manual\|auto]` | Show or switch the permission mode (Shift-Tab does the same in the full-screen chat) |
 | `/compact` | Summarize older messages to free up context (also automatic near the limit) |
