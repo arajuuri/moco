@@ -108,15 +108,20 @@ impl Engine {
 
     pub(super) fn resolve_model(&self, session: &Session, agent: &Agent) -> Result<(&dyn Provider, String, String), String> {
         let model_ref = session.model.clone().or(agent.model.clone()).unwrap_or_else(|| self.cfg.model.clone());
-        let (provider_id, model_id) = config::split_model(&model_ref);
+        let Some((provider_id, model_id)) = config::split_model(&model_ref) else {
+            return match self.fallback.as_deref() {
+                Some(p) => Ok((p, String::new(), model_ref)),
+                None => Err(format!("model '{model_ref}' must be written as provider/model (see `moco models`)")),
+            };
+        };
         match self.providers.get(provider_id).map(|p| p.as_ref()).or(self.fallback.as_deref()) {
             Some(p) => Ok((p, provider_id.to_string(), model_id.to_string())),
             None => {
                 let connected = self.connected_providers();
+                let env = self.cfg.catalog.providers.get(provider_id).and_then(|p| p.env.first()).cloned().unwrap_or_else(|| crate::auth::env_var_for(provider_id));
                 Err(format!(
-                    "provider '{provider_id}' is not connected (no API key). Connected: {}. Run `moco auth {provider_id}` or set {}.",
+                    "provider '{provider_id}' is not connected (no API key). Connected: {}. Run `moco auth {provider_id}` or set {env}.",
                     if connected.is_empty() { "none".to_string() } else { connected.join(", ") },
-                    crate::auth::env_var_for(provider_id)
                 ))
             }
         }

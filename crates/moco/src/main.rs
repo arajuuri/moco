@@ -548,6 +548,77 @@ fn list_models(catalog: &Catalog, app_dir: &std::path::Path, filter: &str, conne
     shown
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct StartupModel {
+    model: String,
+    pick_on_start: bool,
+    notice: Option<String>,
+}
+
+fn provider_env_hint(catalog: &Catalog, provider_id: &str) -> String {
+    catalog.providers.get(provider_id).and_then(|p| p.env.first()).cloned().unwrap_or_else(|| auth::env_var_for(provider_id))
+}
+
+fn resolve_startup_model(
+    explicit_model: Option<String>,
+    resumed_model: Option<String>,
+    config_model: Option<String>,
+    agent_model: Option<String>,
+    catalog: &Catalog,
+    connected: &[String],
+    oneshot: bool,
+) -> Result<StartupModel, String> {
+    if let Some(model) = explicit_model.or(resumed_model).or(config_model).or(agent_model) {
+        let Some((want_provider, _)) = config::split_model(&model) else {
+            return Err(format!("model '{model}' must be written as provider/model (see `moco models`)"));
+        };
+        if !connected.iter().any(|p| p == want_provider) {
+            return Err(format!(
+                "provider '{want_provider}' is not connected. Set {} or run `moco auth {want_provider}`. Connected: {}. Use --model PROVIDER/MODEL to pick another (see `moco models`).",
+                provider_env_hint(catalog, want_provider),
+                if connected.is_empty() { "none".to_string() } else { connected.join(", ") }
+            ));
+        }
+        return Ok(StartupModel { model, pick_on_start: false, notice: None });
+    }
+    if connected.is_empty() {
+        return Err(
+            "no model provider is connected. Run `moco auth <provider>` (or set its API key environment variable), or configure a local provider under `providers` in moco.jsonc. Run `moco models` to see available providers."
+                .into(),
+        );
+    }
+    if connected.len() > 1 && oneshot {
+        return Err(format!(
+            "no default model configured and multiple providers are connected ({}). Use --model PROVIDER/MODEL, set MOCO_MODEL, or set \"model\" in moco.jsonc (see `moco models`).",
+            connected.join(", ")
+        ));
+    }
+    let mut candidates = catalog.listed_models(Some(connected), false);
+    if candidates.is_empty() {
+        candidates = catalog.listed_models(Some(connected), true);
+    }
+    let Some((pid, _, m)) = candidates.first() else {
+        return Err(format!(
+            "no model configured and connected provider(s) ({}) have no models in the catalog. Use --model PROVIDER/MODEL or set \"model\" in moco.jsonc.",
+            connected.join(", ")
+        ));
+    };
+    let model = format!("{pid}/{}", m.id);
+    if connected.len() == 1 {
+        Ok(StartupModel {
+            pick_on_start: false,
+            notice: Some(format!("no default model configured; using {model} (set \"model\" in moco.jsonc or use /model to change)")),
+            model,
+        })
+    } else {
+        Ok(StartupModel {
+            pick_on_start: true,
+            notice: Some(format!("no default model configured; connected: {} (use /model or set \"model\" in moco.jsonc)", connected.join(", "))),
+            model,
+        })
+    }
+}
+
 fn provider_line(p: &ProviderInfo, app_dir: &std::path::Path) -> String {
     let state = if registry::is_connected(p, app_dir) {
         "connected".to_string()
@@ -760,7 +831,7 @@ fn main() {
     let (mut cont, mut prompt, mut dir, mut session_arg) = (false, None, None, None::<String>);
     let mut want_tui: Option<bool> = None;
     let mut effort_arg: Option<String> = None;
-    let mut model = std::env::var("MOCO_MODEL").ok();
+    let mut model = std::env::var("MOCO_MODEL").ok().filter(|s| !s.is_empty());
     let mut agent_id: Option<String> = None;
     let mut permission_mode_arg: Option<String> = None;
     let mut eval_classifier: Option<String> = None;
@@ -866,7 +937,18 @@ fn main() {
     if !agents.iter().any(|a| a.id == agent_id && a.selectable()) {
         die(&format!("unknown agent {agent_id}; available: {}", agents.iter().filter(|a| a.selectable()).map(|a| a.id.as_str()).collect::<Vec<_>>().join(", ")));
     }
-    let model = model.or(cfg.model.clone()).unwrap_or_else(|| "anthropic/claude-sonnet-5-5".into());
+    let explicit_model = model.is_some();
+    let existing_session = chosen.or_else(|| cont.then(|| store.latest_session(&cwd_str).ok().flatten()).flatten());
+    let resumed = existing_session.is_some();
+    if !agent_explicit {
+        if let Some(s) = &existing_session {
+            if agents.iter().any(|a| a.id == s.agent && a.selectable()) {
+                agent_id = s.agent.clone(); // a resumed session keeps its own agent
+            }
+        }
+    }
+    let agent_model = agents.iter().find(|a| a.id == agent_id).and_then(|a| a.model.clone());
+    let resumed_model = existing_session.as_ref().and_then(|s| s.model.clone());
 
     let mut catalog = Catalog::load(&app_dir);
     catalog.apply_config(&cfg.providers);
@@ -875,27 +957,19 @@ fn main() {
         Catalog::refresh_in_background(&app_dir, moco_core::catalog::DEFAULT_URL);
     }
     let providers = registry::build(&catalog, &app_dir);
-    let (want_provider, _) = config::split_model(&model);
-    if !providers.contains_key(want_provider) && !agents.iter().any(|a| a.model.is_some()) {
-        let mut have: Vec<&str> = providers.keys().map(String::as_str).collect();
-        have.sort();
-        die(&format!(
-            "provider '{want_provider}' is not connected. Set {} or run `moco auth {want_provider}`. Connected: {}. Use --model PROVIDER/MODEL to pick another (see `moco models`).",
-            auth::env_var_for(want_provider),
-            if have.is_empty() { "none".to_string() } else { have.join(", ") }
-        ));
-    }
+    let mut connected: Vec<String> = providers.keys().cloned().collect();
+    connected.sort();
+    let startup = resolve_startup_model(model, resumed_model, cfg.model.clone(), agent_model, &catalog, &connected, prompt.is_some() || eval_classifier.is_some())
+        .unwrap_or_else(|e| die(&e));
+    let model = startup.model;
 
     let recovered = store.recover_claims(3).unwrap_or_default();
-    let resumed = chosen.is_some() || cont;
-    let mut session = match chosen.or_else(|| cont.then(|| store.latest_session(&cwd_str).ok().flatten()).flatten()) {
+    let mut session = match existing_session {
         Some(s) => s,
         None => store.create_session(&cwd_str, &agent_id).unwrap_or_else(|e| die(&e.to_string())),
     };
     if agent_explicit {
         stored("the --agent choice", store.set_agent(&session.id, &agent_id));
-    } else if resumed && agents.iter().any(|a| a.id == session.agent && a.selectable()) {
-        agent_id = session.agent.clone(); // a resumed session keeps its own agent
     }
     if let Some(m) = flag_mode {
         if stored("the permission mode", store.set_permission_mode(&session.id, Some(m.name()))) {
@@ -903,7 +977,6 @@ fn main() {
         }
     }
     // An explicit --model / MOCO_MODEL applies to this session; otherwise a resumed session keeps its own.
-    let explicit_model = std::env::args().any(|a| a == "--model" || a == "-m") || std::env::var("MOCO_MODEL").is_ok();
     if explicit_model {
         stored("the --model choice", store.set_model(&session.id, Some(&model)));
         session.model = Some(model.clone());
@@ -1070,7 +1143,7 @@ fn main() {
         );
         let title = engine.store().session(&sid).ok().flatten();
         let model_now = title.as_ref().map(|s| engine.model_ref_for(s)).unwrap_or_default();
-        let host = tui::Host { engine: &engine, session_id: sid.clone(), model: model_now, agent: agent_id.clone(), title: title.and_then(|s| s.title), recovered: recovered.contains(&sid), submit: &submit, command: &command, completer: Some(completer), history_path: app_dir.join("data/tui-history"), cwd: cwd_str.clone(), skills: found_skills.iter().map(|k| (k.id.clone(), k.description.clone())).collect(), custom_commands: found_commands.iter().map(|c| (c.name.clone(), c.description.clone())).collect(), manager: manager.clone(), app_dir: app_dir.clone(), tui: cfg.tui.clone() };
+        let host = tui::Host { engine: &engine, session_id: sid.clone(), model: model_now, agent: agent_id.clone(), title: title.and_then(|s| s.title), recovered: recovered.contains(&sid), submit: &submit, command: &command, completer: Some(completer), history_path: app_dir.join("data/tui-history"), cwd: cwd_str.clone(), skills: found_skills.iter().map(|k| (k.id.clone(), k.description.clone())).collect(), custom_commands: found_commands.iter().map(|c| (c.name.clone(), c.description.clone())).collect(), manager: manager.clone(), app_dir: app_dir.clone(), tui: cfg.tui.clone(), pick_model_on_start: startup.pick_on_start, startup_notice: startup.notice.clone() };
         let result = tui::run(host);
         engine.kill_all_jobs();
         if let Some(m) = &manager {
@@ -1130,6 +1203,9 @@ fn main() {
     let title_of = |sid: &str| engine.store().session(sid).ok().flatten().and_then(|s| s.title);
     let current = |sid: &str| engine.store().session(sid).ok().flatten().map(|s| engine.model_ref_for(&s)).unwrap_or_default();
     println!("{DIM}moco {} | {} | agent {agent_id} | mode {} | {n_sources} config file(s) | /help for commands{RESET}", moco_core::version::VERSION, current(&session.id), engine.permission_mode_of(&session).name());
+    if let Some(note) = &startup.notice {
+        println!("{DIM}{note}{RESET}");
+    }
     if resumed {
         println!("{DIM}session {}: {}{RESET}", short(&session.id), title_of(&session.id).unwrap_or_else(|| "(untitled)".into()));
     }
@@ -1542,5 +1618,92 @@ fn main() {
     }
     if let Some(m) = &manager {
         m.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moco_core::config::{ModelConfig, ProviderConfig};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn startup_model_with_no_providers_is_provider_neutral() {
+        let cat = Catalog::embedded();
+        let err = resolve_startup_model(None, None, None, None, &cat, &[], false).unwrap_err();
+        assert!(err.contains("no model provider is connected"), "{err}");
+        assert!(!err.to_lowercase().contains("anthropic"), "should not mention a default provider: {err}");
+    }
+
+    #[test]
+    fn startup_model_picks_single_connected_provider_in_interactive_and_oneshot() {
+        let cat = Catalog::embedded();
+        let connected = vec!["openai".to_string()];
+        for oneshot in [false, true] {
+            let s = resolve_startup_model(None, None, None, None, &cat, &connected, oneshot).unwrap();
+            assert!(s.model.starts_with("openai/"), "{}", s.model);
+            assert!(!s.pick_on_start);
+            assert!(s.notice.is_some());
+        }
+    }
+
+    #[test]
+    fn startup_model_picks_local_keyless_provider() {
+        let mut cat = Catalog::embedded();
+        cat.apply_config(&BTreeMap::from([(
+            "ollama".to_string(),
+            ProviderConfig { base_url: Some("http://localhost:11434/v1".into()), models: BTreeMap::from([("qwen3-coder".to_string(), ModelConfig::default())]), ..Default::default() },
+        )]));
+        let s = resolve_startup_model(None, None, None, None, &cat, &["ollama".to_string()], true).unwrap();
+        assert_eq!(s.model, "ollama/qwen3-coder");
+        assert!(!s.pick_on_start);
+    }
+
+    #[test]
+    fn startup_model_multiple_providers_opens_picker_in_interactive_and_errors_in_oneshot() {
+        let cat = Catalog::embedded();
+        let connected = vec!["google".to_string(), "openai".to_string()];
+        let interactive = resolve_startup_model(None, None, None, None, &cat, &connected, false).unwrap();
+        assert!(interactive.model.starts_with("google/") || interactive.model.starts_with("openai/"), "{}", interactive.model);
+        assert!(interactive.pick_on_start);
+        assert!(interactive.notice.is_some());
+
+        let err = resolve_startup_model(None, None, None, None, &cat, &connected, true).unwrap_err();
+        assert!(err.contains("multiple providers are connected (google, openai)"), "{err}");
+    }
+
+    #[test]
+    fn startup_model_rejects_bare_model_and_unconnected_provider() {
+        let cat = Catalog::embedded();
+        let connected = vec!["openai".to_string()];
+        let err = resolve_startup_model(Some("gpt-5".into()), None, None, None, &cat, &connected, false).unwrap_err();
+        assert!(err.contains("must be written as provider/model"), "{err}");
+
+        let err = resolve_startup_model(Some("google/gemini-3.8-flash".into()), None, None, None, &cat, &connected, false).unwrap_err();
+        assert!(err.contains("provider 'google' is not connected") && err.contains("Connected: openai"), "{err}");
+    }
+
+    #[test]
+    fn startup_model_respects_precedence_and_resumed_session_model() {
+        let cat = Catalog::embedded();
+        let connected = vec!["google".to_string(), "openai".to_string()];
+        let s = resolve_startup_model(None, Some("google/gemini-3.8-flash".into()), Some("openai/gpt-5".into()), None, &cat, &connected, true).unwrap();
+        assert_eq!(s.model, "google/gemini-3.8-flash");
+        assert!(!s.pick_on_start);
+        assert!(s.notice.is_none());
+
+        let s = resolve_startup_model(Some("openai/gpt-5".into()), Some("google/gemini-3.8-flash".into()), None, None, &cat, &connected, true).unwrap();
+        assert_eq!(s.model, "openai/gpt-5");
+    }
+
+    #[test]
+    fn startup_model_errors_when_connected_provider_has_no_catalog_models() {
+        let mut cat = Catalog::embedded();
+        cat.apply_config(&BTreeMap::from([(
+            "custom".to_string(),
+            ProviderConfig { base_url: Some("http://localhost:8080/v1".into()), ..Default::default() },
+        )]));
+        let err = resolve_startup_model(None, None, None, None, &cat, &["custom".to_string()], false).unwrap_err();
+        assert!(err.contains("have no models in the catalog"), "{err}");
     }
 }

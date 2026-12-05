@@ -73,7 +73,14 @@ impl Engine {
             return Verdict::Allow { risk: "allowed earlier".into(), reason: String::new() };
         }
         let model_ref = settings.model.clone().unwrap_or_else(|| self.small_model_ref(session));
-        let (provider_id, model_id) = config::split_model(&model_ref);
+        let (provider_id, model_id) = match config::split_model(&model_ref) {
+            Some(pair) => pair,
+            None if self.fallback.is_some() => ("", model_ref.as_str()),
+            None => {
+                crate::log_info!("classifier", "session={} decision=ask model={model_ref} reason=missing provider prefix command={shown}", session.id);
+                return Verdict::Ask { reason: format!("the classifier model '{model_ref}' must be written as provider/model") };
+            }
+        };
         if self.provider_for(provider_id).is_none() {
             crate::log_info!("classifier", "session={} decision=ask model={model_ref} reason=provider not connected command={shown}", session.id);
             return Verdict::Ask { reason: format!("the classifier's provider '{provider_id}' is not connected") };
