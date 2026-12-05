@@ -1,5 +1,5 @@
 //! Builds a client for every catalog provider that has credentials.
-use super::{anthropic::Anthropic, gemini::Gemini, openai_chat::OpenAiChat, openai_responses::OpenAiResponses, Provider};
+use super::{anthropic::Anthropic, bedrock_converse::BedrockConverse, gemini::Gemini, openai_chat::OpenAiChat, openai_responses::OpenAiResponses, Provider};
 use crate::auth;
 use crate::catalog::{Catalog, Protocol, ProviderInfo};
 use std::collections::HashMap;
@@ -35,6 +35,11 @@ pub fn build(catalog: &Catalog, app_dir: &Path) -> HashMap<String, Box<dyn Provi
             Some(Protocol::OpenAiChat) => Box::new(OpenAiChat::new(key, p.base_url().unwrap_or_default(), p.headers.clone())),
             Some(Protocol::OpenAiResponses) => Box::new(OpenAiResponses::new(key, p.base_url().unwrap_or_default(), p.headers.clone())),
             Some(Protocol::Gemini) => Box::new(Gemini::new(key, p.base_url().unwrap_or_default(), p.headers.clone())),
+            Some(Protocol::BedrockConverse) => {
+                let mut client = BedrockConverse::new(key, p.base_url().unwrap_or_default(), p.headers.clone());
+                client.prompt_cache = p.prompt_cache.unwrap_or(false);
+                Box::new(client)
+            }
             None => continue,
         };
         out.insert(id.clone(), Box::new(super::Logged::new(id, client)));
@@ -71,6 +76,11 @@ mod tests {
         cat2.apply_config(&BTreeMap::from([("openai".to_string(), ProviderConfig { protocol: Some("openai-responses".into()), ..Default::default() })]));
         let built2 = build(&cat2, &dir);
         assert!(built2.contains_key("google") && built2.contains_key("openai"));
+        // Bedrock is connected by its bearer key alone: the endpoint comes from the region.
+        std::fs::write(dir.join("auth.json"), r#"{"amazon-bedrock":{"key":"ABSK-x"}}"#).unwrap();
+        assert!(build(&Catalog::embedded(), &dir).contains_key("amazon-bedrock"));
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        assert!(!build(&Catalog::embedded(), &dir).contains_key("amazon-bedrock") || std::env::var("AWS_BEARER_TOKEN_BEDROCK").is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

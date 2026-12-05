@@ -65,7 +65,7 @@ impl Decoder {
             return Err(corrupt("prelude checksum mismatch"));
         }
         let (total, headers_len) = (be32(&self.buf[0..4]) as usize, be32(&self.buf[4..8]) as usize);
-        if total < PRELUDE + 4 || total > MAX_MESSAGE || headers_len > total - PRELUDE - 4 {
+        if !(PRELUDE + 4..=MAX_MESSAGE).contains(&total) || headers_len > total - PRELUDE - 4 {
             return Err(corrupt(format!("impossible lengths (total {total}, headers {headers_len})")));
         }
         if self.buf.len() < total {
