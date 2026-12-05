@@ -32,7 +32,7 @@ moco -p "prompt"                    # one-shot; bare `moco` is the interactive T
 
 ## Issues and project board
 
-Track work with GitHub's fields, not labels or title prefixes: issue Type (Bug, Feature, Enhancement, Task), Priority (Urgent/High/Medium/Low), and on the Moco project Status, Size and Estimate (hours). Area labels (`security`, `stability`, `performance`, `error-handling`, `code-quality`) are separate. Don't put `[High]` or `[Bug]` in titles or recreate the old `bug`/`enhancement`/`priority:` labels. Definitions and `gh` recipes are in `CONTRIBUTING.md`. `archive#N` in code and docs is an issue or PR from the private archive (the tracker restarted); `#N` is an issue in this repo.
+Track work with GitHub's fields, not labels or title prefixes: issue Type (Bug, Feature, Enhancement, Task), Priority (Urgent/High/Medium/Low), and on the Moco project Status, Size and Estimate (hours). Area labels (`security`, `stability`, `performance`, `error-handling`, `code-quality`) are separate. Don't put `[High]` or `[Bug]` in titles or recreate the old `bug`/`enhancement`/`priority:` labels. Definitions and `gh` recipes are in `CONTRIBUTING.md`. This is a public repository: only include information that can be public in issues, pull requests and comments. `archive#N` in code and docs is an issue or PR from the private archive (the tracker restarted); `#N` is an issue in this repo.
 
 ## Architecture
 

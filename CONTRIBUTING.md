@@ -5,6 +5,8 @@ How moco's issues are classified, prioritized, sized and tracked. Work lives in
 [Moco](https://github.com/orgs/arajuuri/projects/1). Code conventions and commands are in
 [AGENTS.md](AGENTS.md).
 
+**Public repository.** This is a public repository. Only include information that can be public in issues, pull requests and comments—never post credentials, private hostnames, personal data or other confidential details.
+
 **Issue references in the code and docs.** moco's tracker started over when the repository was made
 public, and the earlier history lives in a private archive. A reference written `archive#113` is an
 issue or pull request from that archive: it no longer links anywhere, but the comment around it says
@@ -65,6 +67,7 @@ Do not recreate `bug`, `enhancement` or `priority: *`. Type and Priority replace
 
 ## Titles and bodies
 
+- **Public content only:** issues and comments are public, so never include secrets, private infrastructure details or anything else that cannot be shared publicly.
 - Titles are plain, descriptive sentences. **No `[High]`, `[Bug]`, `[Stability]` prefixes**;
   that information is in the fields.
 - Bug reports should state where (files/functions), the problem, and a concrete failure
