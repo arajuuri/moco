@@ -306,6 +306,10 @@ pub struct Engine {
     jobs: jobs::Jobs,
     /// Told about background job completions (the UI prints them).
     notifier: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Per-session small-model overrides set at runtime (not persisted to config).
+    small_models: Mutex<HashMap<String, String>>,
+    /// Process-wide default small model (starts from `cfg.small_model`; updated when saved as default).
+    default_small_model: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -379,13 +383,45 @@ impl Engine {
     /// Single provider answering every model ref.
     pub fn new(store: Store, provider: Box<dyn Provider>, cfg: EngineConfig) -> Self {
         let cfg = cfg.hiding_provider_keys();
-        Engine { store: Mutex::new(store), providers: HashMap::new(), fallback: Some(provider), tools: tools::all(subagent_list(&cfg), cfg.skills.clone(), cfg.websearch.clone()).into_iter().map(Arc::from).collect(), cfg, auto_failed: Mutex::new(HashSet::new()), prompt_lock: Mutex::new(()), snapshot_off: Mutex::new(HashSet::new()), check_failing: Mutex::new(HashSet::new()), title_tried: Mutex::new(HashSet::new()), classified: Mutex::new(HashSet::new()), unpriced_noted: Mutex::new(HashSet::new()), notified: Mutex::new(HashSet::new()), me: Mutex::new(std::sync::Weak::new()), jobs: jobs::Jobs::default(), notifier: Mutex::new(None), limit_state: Default::default() }
+        let default_small_model = Mutex::new(cfg.small_model.clone());
+        Engine { store: Mutex::new(store), providers: HashMap::new(), fallback: Some(provider), tools: tools::all(subagent_list(&cfg), cfg.skills.clone(), cfg.websearch.clone()).into_iter().map(Arc::from).collect(), cfg, auto_failed: Mutex::new(HashSet::new()), prompt_lock: Mutex::new(()), snapshot_off: Mutex::new(HashSet::new()), check_failing: Mutex::new(HashSet::new()), title_tried: Mutex::new(HashSet::new()), classified: Mutex::new(HashSet::new()), unpriced_noted: Mutex::new(HashSet::new()), notified: Mutex::new(HashSet::new()), me: Mutex::new(std::sync::Weak::new()), jobs: jobs::Jobs::default(), notifier: Mutex::new(None), limit_state: Default::default(), small_models: Mutex::new(HashMap::new()), default_small_model }
     }
 
     /// One client per provider id; a model ref's provider part picks the client.
     pub fn with_providers(store: Store, providers: HashMap<String, Box<dyn Provider>>, cfg: EngineConfig) -> Self {
         let cfg = cfg.hiding_provider_keys();
-        Engine { store: Mutex::new(store), providers, fallback: None, tools: tools::all(subagent_list(&cfg), cfg.skills.clone(), cfg.websearch.clone()).into_iter().map(Arc::from).collect(), cfg, auto_failed: Mutex::new(HashSet::new()), prompt_lock: Mutex::new(()), snapshot_off: Mutex::new(HashSet::new()), check_failing: Mutex::new(HashSet::new()), title_tried: Mutex::new(HashSet::new()), classified: Mutex::new(HashSet::new()), unpriced_noted: Mutex::new(HashSet::new()), notified: Mutex::new(HashSet::new()), me: Mutex::new(std::sync::Weak::new()), jobs: jobs::Jobs::default(), notifier: Mutex::new(None), limit_state: Default::default() }
+        let default_small_model = Mutex::new(cfg.small_model.clone());
+        Engine { store: Mutex::new(store), providers, fallback: None, tools: tools::all(subagent_list(&cfg), cfg.skills.clone(), cfg.websearch.clone()).into_iter().map(Arc::from).collect(), cfg, auto_failed: Mutex::new(HashSet::new()), prompt_lock: Mutex::new(()), snapshot_off: Mutex::new(HashSet::new()), check_failing: Mutex::new(HashSet::new()), title_tried: Mutex::new(HashSet::new()), classified: Mutex::new(HashSet::new()), unpriced_noted: Mutex::new(HashSet::new()), notified: Mutex::new(HashSet::new()), me: Mutex::new(std::sync::Weak::new()), jobs: jobs::Jobs::default(), notifier: Mutex::new(None), limit_state: Default::default(), small_models: Mutex::new(HashMap::new()), default_small_model }
+    }
+
+    /// Override the small model for one session (in memory only; `None` clears the override).
+    pub fn set_session_small_model(&self, sid: &str, model: Option<&str>) {
+        let mut map = lock(&self.small_models);
+        match model {
+            Some(m) => {
+                map.insert(sid.to_string(), m.to_string());
+            }
+            None => {
+                map.remove(sid);
+            }
+        }
+    }
+
+    /// Update the process-wide default small model (called after persisting `"small_model"` to user config).
+    pub fn set_default_small_model(&self, model: Option<&str>) {
+        *lock(&self.default_small_model) = model.map(String::from);
+    }
+
+    /// The effective small model for `session`: per-session override, else default `small_model`, else the session's active model.
+    pub fn small_model_for(&self, session: &Session) -> String {
+        if let Some(m) = lock(&self.small_models).get(&session.id) {
+            return m.clone();
+        }
+        if let Some(m) = lock(&self.default_small_model).as_ref() {
+            return m.clone();
+        }
+        let agent = agent::find(self.agents_of(session), &session.agent).or_else(|| self.agents_of(session).first().cloned());
+        session.model.clone().or(agent.and_then(|a| a.model)).unwrap_or_else(|| self.cfg.model.clone())
     }
 
     pub fn catalog(&self) -> &catalog::Catalog {
@@ -1775,6 +1811,31 @@ mod tests {
             RunOutcome::Failed(m) => assert!(m.contains("must be written as provider/model"), "{m}"),
             other => panic!("{other:?}"),
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn runtime_small_model_overrides_are_per_session_and_respect_default() {
+        let dir = std::env::temp_dir().join(crate::id::new_id("moco-eng-small"));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let store = Store::open_memory().unwrap();
+        let s1 = store.create_session(dir.join("work").to_str().unwrap(), "build").unwrap();
+        let s2 = store.create_session(dir.join("work").to_str().unwrap(), "build").unwrap();
+        let engine = Engine::with_providers(store, HashMap::new(), EngineConfig::new("openai/gpt-5", dir.join("app")));
+
+        assert_eq!(engine.small_model_for(&s1), "openai/gpt-5");
+        assert_eq!(engine.small_model_for(&s2), "openai/gpt-5");
+
+        engine.set_session_small_model(&s1.id, Some("google/gemini-3.8-flash"));
+        assert_eq!(engine.small_model_for(&s1), "google/gemini-3.8-flash");
+        assert_eq!(engine.small_model_for(&s2), "openai/gpt-5", "session override stays isolated");
+
+        engine.set_default_small_model(Some("openai/gpt-5-mini"));
+        assert_eq!(engine.small_model_for(&s1), "google/gemini-3.8-flash", "explicit session override wins");
+        assert_eq!(engine.small_model_for(&s2), "openai/gpt-5-mini", "other sessions see the new default");
+
+        engine.set_session_small_model(&s1.id, None);
+        assert_eq!(engine.small_model_for(&s1), "openai/gpt-5-mini", "clearing session override falls back to default");
         let _ = std::fs::remove_dir_all(dir);
     }
 

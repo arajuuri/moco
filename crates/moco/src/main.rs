@@ -1335,7 +1335,7 @@ fn main() {
                 }
             }
             "/help" => println!(
-                "/model [FILTER|PROVIDER/MODEL]  show, search or switch the model for this session\n/model default [PROVIDER/MODEL] save the current or named model as the default\n/agent <id>                     switch agent\n/mode [manual|auto]             ask before acting (manual, the default) or run tools without asking (auto)\n/effort [level|default]          reasoning effort for models that offer levels\n/compact                        summarize older messages to free up context\n/sessions [all|archived]       list sessions (/resume <n|id> to continue one)\n/rename <title>                 name this session\n/fork [N]                       copy this conversation into a new session\n/archive [n|id]                 hide a session from the list (/unarchive to restore)\n/undo, /redo                    undo the last turn's file changes and messages, or bring them back\n/diff                           changes in the working tree since this session started\n/new                            start a new session\n/jobs                           background commands and subagents (output <id>, kill <id>)\n/permissions                    what the classifier allowed automatically, and the saved always-allow rules\n/permissions remove <n>|clear   forget one saved always-allow rule (or <action> <pattern>), or all of them\n!<command>                      run a shell command yourself; the assistant is told\n/skills, /commands, /mcp       list skills, custom slash commands (also MCP prompts) and MCP servers (@name mentions a skill, agent or file)\n/exit                           quit (Ctrl-C interrupts a running turn)"
+                "/model [FILTER|PROVIDER/MODEL]  show, search or switch the model for this session\n/model default [PROVIDER/MODEL] save the current or named model as the default\n/model small [default] [P/M]    show, switch or save the small model (titles, suggestions, classifier)\n/agent <id>                     switch agent\n/mode [manual|auto]             ask before acting (manual, the default) or run tools without asking (auto)\n/effort [level|default]          reasoning effort for models that offer levels\n/compact                        summarize older messages to free up context\n/sessions [all|archived]       list sessions (/resume <n|id> to continue one)\n/rename <title>                 name this session\n/fork [N]                       copy this conversation into a new session\n/archive [n|id]                 hide a session from the list (/unarchive to restore)\n/undo, /redo                    undo the last turn's file changes and messages, or bring them back\n/diff                           changes in the working tree since this session started\n/new                            start a new session\n/jobs                           background commands and subagents (output <id>, kill <id>)\n/permissions                    what the classifier allowed automatically, and the saved always-allow rules\n/permissions remove <n>|clear   forget one saved always-allow rule (or <action> <pattern>), or all of them\n!<command>                      run a shell command yourself; the assistant is told\n/skills, /commands, /mcp       list skills, custom slash commands (also MCP prompts) and MCP servers (@name mentions a skill, agent or file)\n/exit                           quit (Ctrl-C interrupts a running turn)"
             ),
             l if l == "/sessions" || l.starts_with("/sessions ") => {
                 let which = l.trim_start_matches("/sessions").trim();
@@ -1469,8 +1469,52 @@ fn main() {
             l if l.starts_with("/model") => {
                 let arg = l.trim_start_matches("/model").trim();
                 let connected = engine.connected_providers();
+                let current_small = |sid: &str| engine.store().session(sid).ok().flatten().map(|s| engine.small_model_for(&s)).unwrap_or_default();
                 if arg.is_empty() {
-                    println!("{DIM}model: {}{RESET}\nconnected: {}\n/model <filter> searches; /model provider/model switches for this session; /model default [provider/model] saves the default", current(&session.id), connected.join(", "));
+                    println!("{DIM}model: {} (small: {}){RESET}\nconnected: {}\n/model <filter> searches; /model provider/model switches for this session; /model default [provider/model] saves the default; /model small [default] [provider/model] sets the small model", current(&session.id), current_small(&session.id), connected.join(", "));
+                } else if arg == "small" || arg.starts_with("small ") {
+                    let rest = arg.strip_prefix("small").unwrap().trim();
+                    if rest.is_empty() {
+                        println!("{DIM}small model: {}{RESET}\n/model small provider/model switches for this session; /model small default [provider/model] saves the default; /model small clear resets", current_small(&session.id));
+                    } else if rest == "clear" {
+                        engine.set_session_small_model(&session.id, None);
+                        println!("{DIM}small model: reset to default ({}){RESET}", current_small(&session.id));
+                    } else if rest == "default" || rest.starts_with("default ") {
+                        let cur = current_small(&session.id);
+                        let target = rest.strip_prefix("default").unwrap().trim();
+                        let target = if target.is_empty() { cur.as_str() } else { target };
+                        if let Some((pid, mid)) = config::split_model(target) {
+                            if connected.iter().any(|c| c == pid) {
+                                let known = engine.catalog().model(pid, mid).is_some();
+                                let note = if known { "" } else { " (not in the catalog: no price or context limit)" };
+                                engine.set_session_small_model(&session.id, Some(target));
+                                match config::save_small_model(&app_dir, target) {
+                                    Ok(path) => {
+                                        engine.set_default_small_model(Some(target));
+                                        println!("{DIM}default small model: {target} (saved to {}){note}{RESET}", tilde(&path.display().to_string()));
+                                    }
+                                    Err(e) => eprintln!("could not save default small model: {e}"),
+                                }
+                            } else {
+                                println!("provider '{pid}' is not connected; run `moco auth {pid}`");
+                            }
+                        } else {
+                            println!("model '{target}' must be written as provider/model (see `moco models`)");
+                        }
+                    } else if let Some((pid, mid)) = config::split_model(rest).filter(|(p, _)| connected.iter().any(|c| c == p) && !rest.contains(' ')) {
+                        let known = engine.catalog().model(pid, mid).is_some();
+                        engine.set_session_small_model(&session.id, Some(rest));
+                        println!("{DIM}small model: {rest}{}{RESET}", if known { "" } else { " (not in the catalog: no price or context limit)" });
+                    } else if rest.contains('/') && !rest.contains(' ') && engine.catalog().providers.contains_key(rest.split('/').next().unwrap_or("")) {
+                        println!("provider '{}' is not connected; run `moco auth {}`", rest.split('/').next().unwrap_or(""), rest.split('/').next().unwrap_or(""));
+                    } else {
+                        let n = list_models(engine.catalog(), &app_dir, rest, true, false, 25);
+                        if n == 0 {
+                            println!("no connected model matches '{rest}'");
+                        } else if n > 25 {
+                            println!("... more; narrow the filter");
+                        }
+                    }
                 } else if arg == "default" || arg.starts_with("default ") {
                     let cur = current(&session.id);
                     let target = arg.strip_prefix("default").unwrap().trim();

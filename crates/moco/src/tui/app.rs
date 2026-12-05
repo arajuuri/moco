@@ -66,6 +66,7 @@ pub enum AppEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickKind {
     Model,
+    SmallModel,
     Session,
     Agent,
     Command,
@@ -1228,7 +1229,7 @@ impl App {
                 p.filter.clear();
                 p.sel = 0;
             }
-            KeyCode::Char('s') if ctrl && matches!(p.kind, PickKind::Model) => {
+            KeyCode::Char('s') if ctrl && matches!(p.kind, PickKind::Model | PickKind::SmallModel) => {
                 let vis = p.visible();
                 if let Some(&i) = vis.get(p.sel) {
                     let (kind, value) = (p.kind, p.items[i].value.clone());
@@ -1787,7 +1788,7 @@ impl App {
                 v.push(if sel { fill(vec![Span::styled(line, t.bar_hi)], inner_w, t.bar_hi) } else { Line::from(vec![Span::styled(clip_width(&format!(" {} {label}{pad}", " "), inner_w), t.text), Span::styled(clip_width(&format!("  {}", it.detail), inner_w.saturating_sub(label_w + 4)), t.dim)]) });
             }
             let mut title_spans = vec![Span::styled(format!(" {} {} ", p.title, g.sep), t.accent.add_modifier(Modifier::BOLD)), Span::styled(format!("{} ", vis.len()), t.dim)];
-            if p.kind == PickKind::Model {
+            if matches!(p.kind, PickKind::Model | PickKind::SmallModel) {
                 title_spans.push(Span::styled(format!("{} Enter session {} Ctrl-S default ", g.sep, g.sep), t.dim));
             }
             let title = Line::from(title_spans);
@@ -2772,9 +2773,15 @@ mod tests {
         assert!(a.picker.is_some());
         assert_eq!(press(&mut a, KeyCode::Enter), Action::Picked { kind: PickKind::Command, value: "v-item29".into() });
         // Ctrl-S in the model picker emits PickedDefault and closes the picker; Enter stays session-only.
-        a.open_picker(Picker::new(PickKind::Model, "model: Enter for this session, Ctrl-S to set default", items(&["openai/gpt-5", "google/gemini-3.8-pro"]), ""));
+        a.open_picker(Picker::new(PickKind::Model, "model", items(&["openai/gpt-5", "google/gemini-3.8-pro"]), ""));
         press(&mut a, KeyCode::Down);
         assert_eq!(a.update(ctrl('s')), Action::PickedDefault { kind: PickKind::Model, value: "v-google/gemini-3.8-pro".into() });
+        assert!(a.picker.is_none());
+        // SmallModel picker also supports Enter (session-only) and Ctrl-S (save as default).
+        a.open_picker(Picker::new(PickKind::SmallModel, "small model", items(&["openai/gpt-5-mini", "google/gemini-3.8-flash"]), ""));
+        let small_screen = screen(&mut a, 80, 14).join("\n");
+        assert!(small_screen.contains("small model") && small_screen.contains("Ctrl-S default"), "{small_screen}");
+        assert_eq!(a.update(ctrl('s')), Action::PickedDefault { kind: PickKind::SmallModel, value: "v-openai/gpt-5-mini".into() });
         assert!(a.picker.is_none());
         // Ctrl-P opens the palette from the composer.
         assert_eq!(a.update(key(KeyCode::Char('p'), KeyModifiers::CONTROL)), Action::Palette);

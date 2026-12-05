@@ -981,6 +981,16 @@ pub fn split_model(s: &str) -> Option<(&str, &str)> {
 /// Persist `"model"` in the user's config file (`<app_dir>/config/moco.jsonc`, or existing `moco.json`),
 /// preserving other settings and JSONC comments. Never touches project configs.
 pub fn save_default_model(app_dir: &Path, model: &str) -> Result<PathBuf, String> {
+    save_user_model_key(app_dir, "model", model)
+}
+
+/// Persist `"small_model"` in the user's config file (`<app_dir>/config/moco.jsonc`, or existing `moco.json`),
+/// preserving other settings and JSONC comments. Never touches project configs.
+pub fn save_small_model(app_dir: &Path, model: &str) -> Result<PathBuf, String> {
+    save_user_model_key(app_dir, "small_model", model)
+}
+
+fn save_user_model_key(app_dir: &Path, key: &str, model: &str) -> Result<PathBuf, String> {
     if split_model(model).is_none() {
         return Err(format!("model '{model}' must be written as provider/model"));
     }
@@ -999,7 +1009,7 @@ pub fn save_default_model(app_dir: &Path, model: &str) -> Result<PathBuf, String
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     };
-    let updated = set_top_level_string(&existing, "model", model).map_err(|e| format!("{}: {e}", path.display()))?;
+    let updated = set_top_level_string(&existing, key, model).map_err(|e| format!("{}: {e}", path.display()))?;
     crate::auth::write_private(&path, updated.as_bytes()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -1813,6 +1823,12 @@ mod tests {
         let cfg = load(&app, &app).config;
         assert_eq!(cfg.model.as_deref(), Some("google/gemini-3.8-flash"));
         assert_eq!(cfg.effort.as_deref(), Some("medium"));
+
+        // 6. save_small_model updates "small_model" without disturbing "model".
+        save_small_model(&app, "openai/gpt-5-mini").unwrap();
+        let cfg = load(&app, &app).config;
+        assert_eq!(cfg.model.as_deref(), Some("google/gemini-3.8-flash"));
+        assert_eq!(cfg.small_model.as_deref(), Some("openai/gpt-5-mini"));
 
         let _ = std::fs::remove_dir_all(app);
     }

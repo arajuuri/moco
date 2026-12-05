@@ -448,6 +448,9 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
                             builtin::choose_default_model(&host, &sid, &mut app, &value, "");
                             refresh_status(&mut app, &sid);
                         }
+                        Action::PickedDefault { kind: app::PickKind::SmallModel, value } => {
+                            builtin::choose_default_small_model(&host, &sid, &mut app, &value, "");
+                        }
                         Action::PickedDefault { .. } => {}
                         Action::Dropped { kind, value } => match kind {
                             app::PickKind::Queue => {
@@ -484,6 +487,9 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
                             app::PickKind::Model => {
                                 builtin::choose_model(engine, &sid, &mut app, &value, "");
                                 refresh_status(&mut app, &sid);
+                            }
+                            app::PickKind::SmallModel => {
+                                builtin::choose_small_model(engine, &sid, &mut app, &value, "");
                             }
                             app::PickKind::Effort => {
                                 builtin::choose_effort(engine, &sid, &mut app, (value != "default").then_some(value.as_str()));

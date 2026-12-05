@@ -51,10 +51,9 @@ impl Engine {
         Evaluation { stage: "model", verdict: self.classify_command(session, command, &parsed, settings, &NullUi, cancel) }
     }
 
-    /// The model for small background jobs: `small_model`, else the session's own model.
+    /// The model for small background jobs: per-session override, else `small_model`, else the session's own model.
     pub(super) fn small_model_ref(&self, session: &Session) -> String {
-        let agent = agent::find(self.agents_of(session), &session.agent).or_else(|| self.agents_of(session).first().cloned());
-        self.cfg.small_model.clone().or(session.model.clone()).or(agent.and_then(|a| a.model)).unwrap_or_else(|| self.cfg.model.clone())
+        self.small_model_for(session)
     }
 
     fn provider_for(&self, provider_id: &str) -> Option<&dyn Provider> {
