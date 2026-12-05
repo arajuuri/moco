@@ -14,7 +14,11 @@ impl Engine {
         };
         let reply = self.last_assistant_text(sid)?;
         let model_ref = self.small_model_ref(&session);
-        let (provider_id, model_id) = config::split_model(&model_ref);
+        let (provider_id, model_id) = match config::split_model(&model_ref) {
+            Some(pair) => pair,
+            None if self.fallback.is_some() => ("", model_ref.as_str()),
+            None => return None,
+        };
         let provider = self.providers.get(provider_id).map(|p| p.as_ref()).or(self.fallback.as_deref())?;
         let (effort, max_tokens) = self.short_answer_shape(provider_id, model_id, 40);
         let req = Request {

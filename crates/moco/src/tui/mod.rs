@@ -71,6 +71,10 @@ pub struct Host<'a> {
     pub manager: Option<Arc<moco_core::mcp::Manager>>,
     pub app_dir: std::path::PathBuf,
     pub tui: moco_core::config::TuiConfig,
+    /// Open the model picker on startup when no default model was configured and multiple providers are connected.
+    pub pick_model_on_start: bool,
+    /// Optional info line shown after the banner (e.g., when a model was auto-selected).
+    pub startup_notice: Option<String>,
 }
 
 /// A slash command resolved to a prompt. `agent` and `model` apply to this one prompt only.
@@ -304,9 +308,17 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
             Err(e) => app.rows.push(app::Row::Error(e)),
         };
 
+        if let Some(note) = &host.startup_notice {
+            app.push_info(note.clone());
+        }
         if host.recovered {
             app.push_info("resuming interrupted run");
             start_run(&mut app, &sid, true);
+        } else if host.pick_model_on_start {
+            let items = builtin::model_items(&host, &host.model);
+            if !items.is_empty() {
+                app.open_picker(app::Picker::new(app::PickKind::Model, "choose a model", items, ""));
+            }
         }
 
         // Prompts that were sent during a turn leave the inbox when the engine delivers them: that is when

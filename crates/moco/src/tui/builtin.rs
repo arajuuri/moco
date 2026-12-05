@@ -112,10 +112,14 @@ fn err(app: &mut App, msg: impl Into<String>) {
     app.rows.push(Row::Error(msg.into()));
 }
 
-fn model_items(host: &Host, current: &str) -> Vec<PickItem> {
+pub(super) fn model_items(host: &Host, current: &str) -> Vec<PickItem> {
     let connected = host.engine.connected_providers();
+    let mut listed = host.engine.catalog().listed_models(Some(&connected), false);
+    if listed.is_empty() {
+        listed = host.engine.catalog().listed_models(Some(&connected), true);
+    }
     let mut out = vec![];
-    for (pid, _, m) in host.engine.catalog().listed_models(Some(&connected), false) {
+    for (pid, _, m) in listed {
         let full = format!("{pid}/{}", m.id);
         let price = m.cost.as_ref().map_or("no price".to_string(), |c| format!("${}/{} per M", c.input, c.output));
         let tag = m.status_tag().map_or(String::new(), |s| format!(" [{s}]"));
