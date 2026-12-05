@@ -13,6 +13,7 @@ mod md;
 mod term;
 mod theme;
 
+pub use builtin::apply_classifier_cmd;
 pub use complete::Completer;
 
 use app::{Action, App, AppEvent, Ev};
@@ -495,6 +496,10 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
                                 builtin::choose_effort(engine, &sid, &mut app, (value != "default").then_some(value.as_str()));
                                 refresh_status(&mut app, &sid);
                             }
+                            app::PickKind::Classifier => match builtin::apply_classifier_cmd(engine, &host.app_dir, &value) {
+                                Ok(msg) => app.push_info(msg),
+                                Err(e) => app.rows.push(app::Row::Error(e)),
+                            },
                             app::PickKind::Agent => {
                                 builtin::choose_agent(engine, &sid, &mut app, &value, &value);
                                 refresh_status(&mut app, &sid);

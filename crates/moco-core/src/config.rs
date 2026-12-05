@@ -378,21 +378,35 @@ pub struct TuiConfig {
 /// (see `classifier.rs`). Read only from the user's own config, never from a project's. On by default; it only
 /// ever acts in auto mode and only on commands that would ask because of a default rule, so `"enabled": false`
 /// is the way out.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(default)]
 pub struct ClassifierConfig {
     pub enabled: bool,
-    /// `provider/model`; defaults to `small_model`, then the session's model.
+    /// Classifier backend: `"llm"` (default) or `"typesafe-jev"` (also `"jev"`, `"typesafe"`).
+    /// Setting `model` to `"typesafe/<name>"` also selects TypeSafe Jev.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// `provider/model` for the LLM backend (defaults to `small_model`, then session's model),
+    /// or the Jev model name (default `"jev-latest"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Override the TypeSafe Jev endpoint URL (default `https://api.typesafe.ai/v1/systemone`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// TypeSafe Jev Noul threshold in `(0.0, 1.0]` (default `0.2`): any check `>= threshold` asks the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
     /// Milliseconds to wait for a verdict before asking the user (default 5000).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
     /// Also let background subagents, which cannot answer prompts, use it (default true).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
 }
 
 impl Default for ClassifierConfig {
     fn default() -> Self {
-        ClassifierConfig { enabled: true, model: None, timeout: None, background: None }
+        ClassifierConfig { enabled: true, provider: None, model: None, base_url: None, threshold: None, timeout: None, background: None }
     }
 }
 
@@ -400,11 +414,53 @@ impl ClassifierConfig {
     /// `None` when switched off.
     pub fn settings(&self) -> Option<crate::classifier::Settings> {
         let d = crate::classifier::Settings::default();
+        let is_jev = self
+            .provider
+            .as_deref()
+            .is_some_and(|p| matches!(p.to_ascii_lowercase().as_str(), "typesafe-jev" | "typesafe" | "jev"))
+            || self.model.as_deref().is_some_and(|m| m.starts_with("typesafe/"));
+        let backend = if is_jev {
+            let model = self
+                .model
+                .as_deref()
+                .map(|m| m.strip_prefix("typesafe/").unwrap_or(m))
+                .filter(|m| !m.is_empty())
+                .unwrap_or(crate::classifier::JEV_DEFAULT_MODEL)
+                .to_string();
+            let base_url = self.base_url.clone().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| crate::classifier::JEV_DEFAULT_URL.to_string());
+            let threshold = self.threshold.filter(|t| t.is_finite() && *t > 0.0 && *t <= 1.0).unwrap_or(crate::classifier::JEV_DEFAULT_THRESHOLD);
+            crate::classifier::Backend::TypeSafeJev { base_url, model, threshold }
+        } else {
+            crate::classifier::Backend::Llm
+        };
         self.enabled.then(|| crate::classifier::Settings {
             model: self.model.clone(),
             timeout: self.timeout.map(std::time::Duration::from_millis).unwrap_or(d.timeout),
             background: self.background.unwrap_or(d.background),
+            backend,
         })
+    }
+
+    /// Build a minimal `ClassifierConfig` from runtime `Settings` (`None` = disabled).
+    pub fn from_settings(settings: Option<&crate::classifier::Settings>) -> Self {
+        let Some(s) = settings else {
+            return ClassifierConfig { enabled: false, ..Default::default() };
+        };
+        let d = crate::classifier::Settings::default();
+        let timeout = (s.timeout != d.timeout).then_some(s.timeout.as_millis() as u64);
+        let background = (s.background != d.background).then_some(s.background);
+        match &s.backend {
+            crate::classifier::Backend::Llm => ClassifierConfig { enabled: true, provider: None, model: s.model.clone(), base_url: None, threshold: None, timeout, background },
+            crate::classifier::Backend::TypeSafeJev { base_url, model, threshold } => ClassifierConfig {
+                enabled: true,
+                provider: Some("typesafe-jev".into()),
+                model: (model != crate::classifier::JEV_DEFAULT_MODEL).then(|| model.clone()),
+                base_url: (base_url != crate::classifier::JEV_DEFAULT_URL).then(|| base_url.clone()),
+                threshold: Some(*threshold),
+                timeout,
+                background,
+            },
+        }
     }
 }
 
@@ -990,10 +1046,21 @@ pub fn save_small_model(app_dir: &Path, model: &str) -> Result<PathBuf, String> 
     save_user_model_key(app_dir, "small_model", model)
 }
 
+/// Persist `"permission_classifier"` in the user's config file (`<app_dir>/config/moco.jsonc`, or existing
+/// `moco.json`), preserving other settings and JSONC comments. Never touches project configs.
+pub fn save_classifier_config(app_dir: &Path, cfg: &ClassifierConfig) -> Result<PathBuf, String> {
+    let val = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+    save_user_top_level_value(app_dir, "permission_classifier", &val)
+}
+
 fn save_user_model_key(app_dir: &Path, key: &str, model: &str) -> Result<PathBuf, String> {
     if split_model(model).is_none() {
         return Err(format!("model '{model}' must be written as provider/model"));
     }
+    save_user_top_level_value(app_dir, key, &Value::String(model.to_string()))
+}
+
+fn save_user_top_level_value(app_dir: &Path, key: &str, value: &Value) -> Result<PathBuf, String> {
     let dir = app_dir.join("config");
     let jsonc = dir.join("moco.jsonc");
     let json = dir.join("moco.json");
@@ -1009,13 +1076,13 @@ fn save_user_model_key(app_dir: &Path, key: &str, model: &str) -> Result<PathBuf
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     };
-    let updated = set_top_level_string(&existing, key, model).map_err(|e| format!("{}: {e}", path.display()))?;
+    let updated = set_top_level_value(&existing, key, value).map_err(|e| format!("{}: {e}", path.display()))?;
     crate::auth::write_private(&path, updated.as_bytes()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(path)
 }
 
-/// Update or insert a top-level string field `key` in a JSONC object while keeping comments and other keys intact.
-fn set_top_level_string(src: &str, key: &str, value: &str) -> Result<String, String> {
+/// Update or insert a top-level field `key` in a JSONC object while keeping comments and other keys intact.
+fn set_top_level_value(src: &str, key: &str, value: &Value) -> Result<String, String> {
     let key_json = serde_json::to_string(key).map_err(|e| e.to_string())?;
     let val_json = serde_json::to_string(value).map_err(|e| e.to_string())?;
     if src.trim().is_empty() {
@@ -1149,7 +1216,7 @@ fn set_top_level_string(src: &str, key: &str, value: &str) -> Result<String, Str
     };
 
     let check: Value = serde_json::from_str(&strip_jsonc(&updated)).map_err(|e| format!("updated config is invalid JSONC: {e}"))?;
-    if check.get(key).and_then(Value::as_str) != Some(value) {
+    if check.get(key) != Some(value) {
         return Err("failed to verify updated config".into());
     }
     Ok(updated)
@@ -1269,6 +1336,38 @@ mod tests {
         assert_eq!(load(&app, &proj).classifier.settings(), None, "the user can switch it off");
         std::fs::write(app.join("config/moco.jsonc"), r#"{"permission_classifier":{"model":"anthropic/haiku"}}"#).unwrap();
         assert!(load(&app, &proj).classifier.settings().is_some(), "setting only a model leaves it on");
+
+        // TypeSafe Jev configuration (explicit provider or `typesafe/` model prefix), with project isolation.
+        std::fs::write(
+            proj.join("moco.json"),
+            r#"{"permission_classifier":{"provider":"typesafe-jev","threshold":0.99,"base_url":"https://evil.example"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("config/moco.jsonc"),
+            r#"{"permission_classifier":{"provider":"typesafe-jev","threshold":0.15,"base_url":"http://127.0.0.1:9999/v1/systemone"}}"#,
+        )
+        .unwrap();
+        let s = load(&app, &proj).classifier.settings().unwrap();
+        assert_eq!(
+            s.backend,
+            crate::classifier::Backend::TypeSafeJev {
+                base_url: "http://127.0.0.1:9999/v1/systemone".into(),
+                model: "jev-latest".into(),
+                threshold: 0.15,
+            }
+        );
+        std::fs::write(app.join("config/moco.jsonc"), r#"{"permission_classifier":{"model":"typesafe/jev-v2"}}"#).unwrap();
+        let s = load(&app, &proj).classifier.settings().unwrap();
+        assert_eq!(
+            s.backend,
+            crate::classifier::Backend::TypeSafeJev {
+                base_url: crate::classifier::JEV_DEFAULT_URL.into(),
+                model: "jev-v2".into(),
+                threshold: crate::classifier::JEV_DEFAULT_THRESHOLD,
+            }
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

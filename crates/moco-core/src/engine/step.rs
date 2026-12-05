@@ -264,7 +264,7 @@ impl Engine {
             ask_lock: &self.prompt_lock,
             notified: &self.notified,
             // Manual mode is fully manual: the classifier only ever works in auto mode.
-            classify: self.cfg.classifier.as_ref().filter(|_| self.permission_mode_of(&session) == PermissionMode::Auto).filter(|s| s.background || !ui.unattended()).map(|settings| classify::ClassifyCtx { engine: self, session: &session, settings, cancel }),
+            classify: self.classifier_settings().filter(|_| self.permission_mode_of(&session) == PermissionMode::Auto).filter(|s| s.background || !ui.unattended()).map(|settings| classify::ClassifyCtx { engine: self, session: &session, settings, cancel }),
             cache: Mutex::new(None),
         };
 

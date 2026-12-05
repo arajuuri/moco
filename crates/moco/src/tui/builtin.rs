@@ -39,6 +39,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("queue", "send a prompt after the current turn, or manage waiting prompts"),
     ("jobs", "background commands and subagents"),
     ("permissions", "classifier allows and saved always-allow rules (remove <n>, clear)"),
+    ("classifier", "configure the auto-mode command classifier (typesafe-jev, llm, threshold, off)"),
     ("skills", "list skills"),
     ("commands", "list custom commands"),
     ("mcp", "MCP servers"),
@@ -146,6 +147,105 @@ pub fn choose_agent(engine: &Engine, sid: &str, app: &mut App, id: &str, label: 
 
 fn err(app: &mut App, msg: impl Into<String>) {
     app.rows.push(Row::Error(msg.into()));
+}
+
+/// Apply `/classifier <args>` (used by both TUI and `--plain`), updating the running engine and saving to user config.
+pub fn apply_classifier_cmd(engine: &Engine, app_dir: &std::path::Path, args: &str) -> Result<String, String> {
+    let args = args.trim();
+    let cur = engine.classifier_settings();
+    if args.is_empty() {
+        let status = match &cur {
+            None => "off".to_string(),
+            Some(s) => match &s.backend {
+                moco_core::classifier::Backend::Llm => format!("llm ({})", s.model.as_deref().unwrap_or("small_model / session model")),
+                moco_core::classifier::Backend::TypeSafeJev { model, threshold, .. } => format!("typesafe-jev ({model}, threshold {threshold:.2})"),
+            },
+        };
+        return Ok(format!(
+            "classifier: {status}\nusage: /classifier typesafe-jev [threshold] | /classifier llm [provider/model] | /classifier threshold <0..1> | /classifier off"
+        ));
+    }
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    let base = cur.clone().unwrap_or_default();
+    let parse_threshold = |s: &str| -> Result<f64, String> {
+        let t: f64 = s.parse().map_err(|_| format!("threshold must be a number in (0, 1], not '{s}'"))?;
+        if !t.is_finite() || t <= 0.0 || t > 1.0 {
+            return Err(format!("threshold must be in (0, 1], not {t}"));
+        }
+        Ok(t)
+    };
+    let (next, desc): (Option<moco_core::classifier::Settings>, String) = match parts[0].to_ascii_lowercase().as_str() {
+        "off" | "disable" | "disabled" => (None, "off".into()),
+        "typesafe-jev" | "typesafe" | "jev" => {
+            let (cur_url, cur_model, cur_threshold) = match &base.backend {
+                moco_core::classifier::Backend::TypeSafeJev { base_url, model, threshold } => (base_url.clone(), model.clone(), *threshold),
+                moco_core::classifier::Backend::Llm => (moco_core::classifier::JEV_DEFAULT_URL.into(), moco_core::classifier::JEV_DEFAULT_MODEL.into(), moco_core::classifier::JEV_DEFAULT_THRESHOLD),
+            };
+            let threshold = if let Some(raw) = parts.get(1) { parse_threshold(raw)? } else { cur_threshold };
+            let s = moco_core::classifier::Settings {
+                backend: moco_core::classifier::Backend::TypeSafeJev { base_url: cur_url, model: cur_model.clone(), threshold },
+                ..base
+            };
+            let key_note = if moco_core::classifier::load_jev_key(app_dir).is_none() {
+                " (note: set TYPESAFE_API_KEY or run `moco auth typesafe`)"
+            } else {
+                ""
+            };
+            (Some(s), format!("typesafe-jev ({cur_model}, threshold {threshold:.2}){key_note}"))
+        }
+        "llm" | "default" => {
+            let model = parts.get(1).copied();
+            if let Some(m) = model {
+                let Some((pid, _)) = moco_core::config::split_model(m) else {
+                    return Err(format!("model '{m}' must be written as provider/model (see `moco models`)"));
+                };
+                if !engine.connected_providers().iter().any(|c| c == pid) {
+                    return Err(format!("provider '{pid}' is not connected; run `moco auth {pid}`"));
+                }
+            }
+            let s = moco_core::classifier::Settings { model: model.map(String::from), backend: moco_core::classifier::Backend::Llm, ..base };
+            (Some(s), format!("llm ({})", model.unwrap_or("small_model / session model")))
+        }
+        "threshold" => {
+            let Some(raw) = parts.get(1) else {
+                return Err("usage: /classifier threshold <0..1> (e.g. 0.2; TypeSafe Jev only)".into());
+            };
+            let threshold = parse_threshold(raw)?;
+            let (base_url, model) = match &base.backend {
+                moco_core::classifier::Backend::TypeSafeJev { base_url, model, .. } => (base_url.clone(), model.clone()),
+                moco_core::classifier::Backend::Llm => {
+                    return Err("threshold only applies to TypeSafe Jev; switch first with `/classifier typesafe-jev <threshold>`".into());
+                }
+            };
+            let s = moco_core::classifier::Settings {
+                backend: moco_core::classifier::Backend::TypeSafeJev { base_url, model: model.clone(), threshold },
+                ..base
+            };
+            (Some(s), format!("typesafe-jev ({model}, threshold {threshold:.2})"))
+        }
+        _ => return Err("usage: /classifier [typesafe-jev [threshold] | llm [provider/model] | threshold <0..1> | off]".into()),
+    };
+    engine.set_classifier_settings(next.clone());
+    let cfg = moco_core::config::ClassifierConfig::from_settings(next.as_ref());
+    match moco_core::config::save_classifier_config(app_dir, &cfg) {
+        Ok(path) => Ok(format!("classifier: {desc} (saved to {})", crate::tilde(&path.display().to_string()))),
+        Err(e) => Err(format!("classifier updated for this session ({desc}), but could not save config: {e}")),
+    }
+}
+
+fn classifier_items(engine: &Engine) -> Vec<PickItem> {
+    let cur = engine.classifier_settings();
+    let tag = |active: bool| if active { "  (current)" } else { "" };
+    let is_jev = |t: f64| matches!(&cur, Some(s) if matches!(s.backend, moco_core::classifier::Backend::TypeSafeJev { threshold, .. } if (threshold - t).abs() < 0.001));
+    let is_llm = matches!(&cur, Some(s) if matches!(s.backend, moco_core::classifier::Backend::Llm));
+    let is_off = cur.is_none();
+    vec![
+        PickItem { label: "typesafe-jev (threshold 0.10)".into(), detail: format!("strict — ask on any risk >= 0.10{}", tag(is_jev(0.10))), value: "typesafe-jev 0.1".into() },
+        PickItem { label: "typesafe-jev (threshold 0.20)".into(), detail: format!("default — ask on any risk >= 0.20{}", tag(is_jev(0.20))), value: "typesafe-jev 0.2".into() },
+        PickItem { label: "typesafe-jev (threshold 0.35)".into(), detail: format!("relaxed — ask on any risk >= 0.35{}", tag(is_jev(0.35))), value: "typesafe-jev 0.35".into() },
+        PickItem { label: "llm".into(), detail: format!("uses small_model or session model{}", tag(is_llm)), value: "llm".into() },
+        PickItem { label: "off".into(), detail: format!("always ask for shell commands in auto mode{}", tag(is_off)), value: "off".into() },
+    ]
 }
 
 pub(super) fn model_items(host: &Host, current: &str) -> Vec<PickItem> {
@@ -437,6 +537,16 @@ pub fn run(host: &Host, app: &mut App, sid: &str, agent: &str, name: &str, args:
             Err(e) => err(app, format!("store error: {e}")),
         },
         "compact" => return Some(Effect::Compact),
+        "classifier" => {
+            if args.is_empty() {
+                app.open_picker(Picker::new(PickKind::Classifier, "classifier (saves to user config)", classifier_items(engine), ""));
+            } else {
+                match apply_classifier_cmd(engine, &host.app_dir, args) {
+                    Ok(msg) => app.push_info(msg),
+                    Err(e) => err(app, e),
+                }
+            }
+        }
         "theme" => {
             if args.is_empty() {
                 let items = super::theme::available(&host.app_dir, std::path::Path::new(&host.cwd)).into_iter().map(|n| PickItem { detail: String::new(), label: n.clone(), value: n }).collect();
@@ -676,5 +786,32 @@ mod tests {
         assert!(matches!(&rows[3], Row::Tool { state: ToolState::Failed(e), .. } if e == "no such file"));
         assert!(matches!(&rows[4], Row::Info(t) if t == "[job done]"));
         assert_eq!(history_rows(&ms, None).len(), 7);
+    }
+
+    #[test]
+    fn classifier_command_switches_backends_threshold_and_persists_user_config() {
+        let (engine, _) = engine_with_session();
+        let app_dir = std::env::temp_dir().join(moco_core::id::new_id("moco-cls-cmd"));
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        let msg = apply_classifier_cmd(&engine, &app_dir, "typesafe-jev 0.15").unwrap();
+        assert!(msg.contains("typesafe-jev") && msg.contains("0.15"), "{msg}");
+        let loaded = moco_core::config::load(&app_dir, &app_dir).classifier.settings().unwrap();
+        assert!(matches!(loaded.backend, moco_core::classifier::Backend::TypeSafeJev { threshold, .. } if (threshold - 0.15).abs() < 1e-6));
+
+        let msg = apply_classifier_cmd(&engine, &app_dir, "threshold 0.3").unwrap();
+        assert!(msg.contains("0.30"), "{msg}");
+        let loaded = moco_core::config::load(&app_dir, &app_dir).classifier.settings().unwrap();
+        assert!(matches!(loaded.backend, moco_core::classifier::Backend::TypeSafeJev { threshold, .. } if (threshold - 0.3).abs() < 1e-6));
+
+        apply_classifier_cmd(&engine, &app_dir, "llm").unwrap();
+        assert!(matches!(engine.classifier_settings().unwrap().backend, moco_core::classifier::Backend::Llm));
+        assert!(apply_classifier_cmd(&engine, &app_dir, "threshold 0.2").is_err(), "threshold is Jev-only");
+
+        apply_classifier_cmd(&engine, &app_dir, "off").unwrap();
+        assert!(engine.classifier_settings().is_none());
+        assert!(moco_core::config::load(&app_dir, &app_dir).classifier.settings().is_none());
+
+        let _ = std::fs::remove_dir_all(app_dir);
     }
 }

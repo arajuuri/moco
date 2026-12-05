@@ -445,9 +445,11 @@ impl Catalog {
         self.providers.get(provider)?.models.get(model)
     }
 
-    /// Environment variables moco may read for provider API keys.
+    /// Environment variables moco may read for provider API keys (and external classifiers such as TypeSafe Jev).
     pub fn key_env_vars(&self) -> Vec<String> {
-        self.providers.values().flat_map(|p| crate::auth::env_names_for(&p.id, &p.env)).collect()
+        let mut vars: Vec<String> = self.providers.values().flat_map(|p| crate::auth::env_names_for(&p.id, &p.env)).collect();
+        vars.push("TYPESAFE_API_KEY".into());
+        vars
     }
 
     /// Merge `providers` from config: new providers are added, existing ones are overridden field by field.

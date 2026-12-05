@@ -60,7 +60,7 @@ impl EnginePermitter<'_> {
             crate::log_debug!("classifier", "session={} skipped (an explicit rule decides): {}", c.session.id, classifier::sanitize(command, 200));
             return false;
         }
-        match c.engine.classify_command(c.session, command, &parsed, c.settings, self.ui, c.cancel) {
+        match c.engine.classify_command(c.session, command, &parsed, &c.settings, self.ui, c.cancel) {
             classifier::Verdict::Allow { risk, reason } => {
                 // Its own event, not a Notice: an allowed command is not an error, and the TUI marks the tool row with it.
                 self.ui.event(&UiEvent::AutoAllowed { call_id: &req.call_id, command: &classifier::sanitize(command, 100), risk: &risk, reason: &reason });
