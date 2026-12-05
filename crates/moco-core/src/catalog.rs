@@ -112,15 +112,16 @@ pub enum Protocol {
     OpenAiResponses,
     /// Google Gemini API. Verified live with Gemini 3.x and 4 models (2026-11-13).
     Gemini,
-    /// Amazon Bedrock Converse (bearer API key). Not yet verified live (#4).
+    /// Amazon Bedrock Converse (bearer API key). Verified live on Lion and Mojave (#4).
     BedrockConverse,
 }
 
 impl Protocol {
     /// Written from documentation and tested against local servers only.
     pub fn experimental(self) -> bool {
-        // OpenAI Responses (archive#185) and Gemini (archive#181) are verified live; Bedrock is not yet (#4).
-        self == Protocol::BedrockConverse
+        // OpenAI Responses (archive#185), Gemini (archive#181) and Bedrock Converse (#4) are verified live.
+        let _ = self;
+        false
     }
 }
 
@@ -668,7 +669,7 @@ mod tests {
         let mut c = Catalog::embedded();
         let b = &c.providers[BEDROCK];
         assert_eq!(b.protocol(), Some(Protocol::BedrockConverse));
-        assert!(b.protocol().unwrap().experimental());
+        assert!(!b.protocol().unwrap().experimental());
         assert_eq!(b.env, ["AWS_BEARER_TOKEN_BEDROCK"], "a Bedrock API key, not the access-key variables models.dev lists");
         assert!(c.model(BEDROCK, "amazon.nova-pro-v1:0").is_some());
         // Region: config first, then the environment's, else us-east-1; malformed names never reach the host.

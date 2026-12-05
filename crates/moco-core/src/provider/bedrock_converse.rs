@@ -3,8 +3,10 @@
 //! (Nova, Llama, Mistral, DeepSeek, gpt-oss, Claude...). The response is the AWS event-stream binary format
 //! (`eventstream.rs`), one JSON event per frame.
 //!
-//! Written from the AWS documentation and tested against a local fake server only: nothing here has run against real
-//! Bedrock yet (issue #4), so details such as the usage accounting under prompt caching are unconfirmed.
+//! Verified live on macOS 10.7 and 10.14 (#4) with Nova, Mistral, DeepSeek and gpt-oss models (tool use, images,
+//! inference profiles and auth/invalid-request errors). Prompt caching (`cachePoint`) is off by default: Nova rejects
+//! `cachePoint` inside `toolConfig.tools` and Llama rejects prompt caching; caching-enabled models such as Claude on
+//! Bedrock remain untested live.
 //!
 //! Differences from the other adapters worth knowing:
 //! - Converse has no "tool choice: none". With `tools_disabled` the tools stay in the request (the history may contain

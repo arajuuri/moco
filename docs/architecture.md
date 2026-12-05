@@ -189,7 +189,8 @@ share it on purpose. Session exports (`moco sessions export -o`, `/export`) are 
 
 One adapter per wire protocol: Anthropic Messages, OpenAI-compatible Chat Completions, OpenAI Responses, Gemini and
 Bedrock Converse (`bedrock_converse.rs`; its binary AWS event-stream framing is `eventstream.rs`, read through
-`provider::open_bytes`; bearer-key auth only, experimental until tested live, #4).
+`provider::open_bytes`; bearer-key auth only; verified live on Lion and Mojave for #4 with Nova, Mistral, DeepSeek and
+gpt-oss).
 Responses is the default for the built-in `openai` provider (`ProviderInfo::protocol`, archive#185); Gemini has been
 verified live. Both OpenAI protocols were run against api.openai.com for #6 (2026-12-03, with the `gpt-5`, `gpt-4o`
 and `gpt-6` families): tool chains, `--continue`, effort levels, image and PDF input (Chat Completions accepts the `file`
