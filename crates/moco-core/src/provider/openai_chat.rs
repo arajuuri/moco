@@ -9,6 +9,8 @@ pub struct OpenAiChat {
     /// Includes the version path, e.g. `https://api.openai.com/v1`.
     pub base_url: String,
     pub headers: BTreeMap<String, String>,
+    /// Custom header name for the API key (e.g. `x-goog-api-key` for Vertex); `None` sends `authorization: Bearer`.
+    pub auth_header: Option<String>,
     agent: ureq::Agent,
 }
 
@@ -21,6 +23,7 @@ impl OpenAiChat {
             api_key,
             base_url: base_url.trim_end_matches('/').to_string(),
             headers,
+            auth_header: None,
             agent: new_agent(),
         }
     }
@@ -242,13 +245,17 @@ impl Provider for OpenAiChat {
         let url = format!("{}/chat/completions", self.base_url);
         let mut call = self.agent.post(&url).set("content-type", "application/json");
         if let Some(k) = &self.api_key {
-            call = call.set("authorization", &format!("Bearer {k}"));
+            match &self.auth_header {
+                Some(h) => call = call.set(h, k),
+                None => call = call.set("authorization", &format!("Bearer {k}")),
+            }
         }
         for (k, v) in self.headers.iter().chain(req.overlay.headers.iter().map(|(k, v)| (k, v))) {
             call = call.set(k, v);
         }
         let body = build_body(req, self.base_url.contains("api.openai.com")).to_string();
-        let mut shown: Vec<(&str, &str)> = self.api_key.iter().map(|k| ("authorization", k.as_str())).collect();
+        let auth_name = self.auth_header.as_deref().unwrap_or("authorization");
+        let mut shown: Vec<(&str, &str)> = self.api_key.iter().map(|k| (auth_name, k.as_str())).collect();
         shown.extend(self.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(req.overlay.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
         super::trace_http("openai-chat", &url, &shown, &body);
         let lines = super::open_lines("openai-chat", call, body, cancel, classify_http)?;

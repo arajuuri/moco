@@ -58,7 +58,7 @@ tooling, so the code is synchronous Rust on OS threads. HTTP is `ureq`, the data
 | | `blobs.rs`, `media.rs` | Content-addressed attachments; image and PDF recognition and limits |
 | | `export.rs` | Markdown/JSON/JSONL export of a session |
 | Providers | `provider/mod.rs` | Neutral `Request`, `Event`, `Block`, `Provider` trait, `Logged` wrapper |
-| | `provider/{anthropic,openai_chat,openai_responses,gemini,bedrock_converse}.rs` | One adapter per wire protocol |
+| | `provider/{anthropic,openai_chat,openai_responses,gemini,bedrock_converse,vertex}.rs` | One adapter per wire protocol (plus `vertex.rs` per-model dispatch) |
 | | `provider/{registry,effort,retry}.rs`, `catalog.rs`, `auth.rs` | Which providers are connected, reasoning effort, backoff, model catalog, API keys |
 | | `provider/{fake,testserver}.rs` | Test doubles |
 | Tools | `tools/mod.rs` | `Tool`, `ToolCtx`, `Host`, `Permitter`, path helpers, the tool list |
@@ -187,10 +187,11 @@ share it on purpose. Session exports (`moco sessions export -o`, `/export`) are 
   refused reply that dropped it). Gemini 3+ rejects a step whose first function call has no thought signature, so
   `gemini.rs` sends Google's documented dummy `skip_thought_signature_validator` on such calls (#12).
 
-One adapter per wire protocol: Anthropic Messages, OpenAI-compatible Chat Completions, OpenAI Responses, Gemini and
+One adapter per wire protocol: Anthropic Messages, OpenAI-compatible Chat Completions, OpenAI Responses, Gemini,
 Bedrock Converse (`bedrock_converse.rs`; its binary AWS event-stream framing is `eventstream.rs`, read through
 `provider::open_bytes`; bearer-key auth only; verified live on Lion and Mojave for #4 with Nova, Mistral, DeepSeek and
-gpt-oss).
+gpt-oss), and Google Vertex AI (`vertex.rs`, #3: dispatches Gemini models to `gemini.rs` and
+OpenAI-compatible MaaS models to `openai_chat.rs` with `x-goog-api-key` auth; Claude on Vertex is not supported).
 Responses is the default for the built-in `openai` provider (`ProviderInfo::protocol`, archive#185); Gemini has been
 verified live. Both OpenAI protocols were run against api.openai.com for #6 (2026-12-03, with the `gpt-5`, `gpt-4o`
 and `gpt-6` families): tool chains, `--continue`, effort levels, image and PDF input (Chat Completions accepts the `file`

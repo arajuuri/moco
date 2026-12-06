@@ -496,6 +496,15 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
+/// Read a non-secret line from stdin with a prompt.
+fn read_prompt(prompt: &str) -> String {
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    line.trim().to_string()
+}
+
 /// Read a secret from stdin; echo is turned off when stdin is a terminal.
 fn read_secret(prompt: &str) -> String {
     eprint!("{prompt}");
@@ -662,19 +671,56 @@ fn main() {
     // Subcommands that need no session.
     match raw.first().map(String::as_str) {
         Some("auth") => {
-            let Some(provider) = raw.get(1) else { die("usage: moco auth <provider>   (reads the key from stdin)") };
+            const USAGE: &str = "usage: moco auth <provider> [--project ID] [--region REGION]";
+            let (mut provider, mut project, mut region) = (None::<String>, None::<String>, None::<String>);
+            let mut it = raw.iter().skip(1);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--project" => project = Some(it.next().cloned().unwrap_or_else(|| die("--project needs a value"))),
+                    "--region" => region = Some(it.next().cloned().unwrap_or_else(|| die("--region needs a value"))),
+                    f if f.starts_with('-') => die(&format!("unknown option {f}; {USAGE}")),
+                    _ if provider.is_none() => provider = Some(a.clone()),
+                    _ => die(USAGE),
+                }
+            }
+            let Some(provider) = provider else { die(USAGE) };
+            if let Some(p) = &project {
+                if !moco_core::catalog::valid_region(p) {
+                    die(&format!("invalid project '{p}' (use lowercase letters, digits, and hyphens)"));
+                }
+            }
+            if let Some(r) = &region {
+                if !moco_core::catalog::valid_region(r) {
+                    die(&format!("invalid region '{r}' (use lowercase letters, digits, and hyphens)"));
+                }
+            }
             let catalog = Catalog::load(&app_dir);
             let builtin_service = matches!(provider.as_str(), "typesafe" | "brave" | "tavily" | "exa");
             if !builtin_service && !catalog.providers.contains_key(provider.as_str()) {
                 eprintln!("note: '{provider}' is not in the model catalog; storing the key anyway (define it under `providers` in moco.jsonc)");
             }
-            let key = read_secret(&format!("API key for {provider}: "));
-            if key.is_empty() {
-                die("empty key, nothing stored");
+            let has_key = auth::load_key(&provider, &app_dir).is_some();
+            if !(has_key && (project.is_some() || region.is_some())) {
+                let key = read_secret(&format!("API key for {provider}: "));
+                if key.is_empty() {
+                    die("empty key, nothing stored");
+                }
+                match auth::store_key(&provider, &key, &app_dir) {
+                    Ok(p) => println!("stored in {} (mode 600)", p.display()),
+                    Err(e) => die(&format!("could not store key: {e}")),
+                }
             }
-            match auth::store_key(provider, &key, &app_dir) {
-                Ok(p) => println!("stored in {} (mode 600)", p.display()),
-                Err(e) => die(&format!("could not store key: {e}")),
+            if provider == moco_core::catalog::GOOGLE_VERTEX && project.is_none() && std::io::stdin().is_terminal() {
+                let entered = read_prompt("Google Cloud project ID (optional, needed for MaaS; Enter to skip): ");
+                if !entered.is_empty() {
+                    project = Some(entered);
+                }
+            }
+            if project.is_some() || region.is_some() {
+                match moco_core::config::save_provider_settings(&app_dir, &provider, project.as_deref(), region.as_deref()) {
+                    Ok(p) => println!("updated {} in {}", provider, p.display()),
+                    Err(e) => die(&format!("could not save {provider} settings: {e}")),
+                }
             }
             return;
         }
@@ -870,7 +916,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: moco [--continue | --session ID] [--model PROVIDER/MODEL] [--agent ID] [--permission-mode manual|auto] [--effort LEVEL] [--dir PATH] [-p PROMPT [--max-cost USD] [--max-steps N]] [--plain] [--version]\n       -p exit status: 0 done, 1 failed, 2 usage error, 3 stopped by a spending limit (--max-cost, --max-steps or the `limits` config)\n       moco sessions [--all] [--archived] | rename ID TITLE | archive ID | unarchive ID\n       moco models [FILTER] [--refresh] [--all]\n       moco auth PROVIDER\n       moco logs [--follow] [--lines N] [--path]\n       moco permissions [--dir DIR] [remove N | remove ACTION PATTERN | clear]\n\nlogging: MOCO_LOG=error|warn|info|debug|trace (default warn; `warn,mcp=trace` sets one target) or the `log` config key.\n         Files: <data dir>/data/logs/moco-YYYY-MM-DD.log (7 days kept). Nothing is ever printed to the terminal."
+                    "usage: moco [--continue | --session ID] [--model PROVIDER/MODEL] [--agent ID] [--permission-mode manual|auto] [--effort LEVEL] [--dir PATH] [-p PROMPT [--max-cost USD] [--max-steps N]] [--plain] [--version]\n       -p exit status: 0 done, 1 failed, 2 usage error, 3 stopped by a spending limit (--max-cost, --max-steps or the `limits` config)\n       moco sessions [--all] [--archived] | rename ID TITLE | archive ID | unarchive ID\n       moco models [FILTER] [--refresh] [--all]\n       moco auth PROVIDER [--project ID] [--region REGION]\n       moco logs [--follow] [--lines N] [--path]\n       moco permissions [--dir DIR] [remove N | remove ACTION PATTERN | clear]\n\nlogging: MOCO_LOG=error|warn|info|debug|trace (default warn; `warn,mcp=trace` sets one target) or the `log` config key.\n         Files: <data dir>/data/logs/moco-YYYY-MM-DD.log (7 days kept). Nothing is ever printed to the terminal."
                 );
                 return;
             }

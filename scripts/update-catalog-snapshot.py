@@ -7,10 +7,13 @@ Usage: scripts/update-catalog-snapshot.py [--only ID] [path-to-api.json]   (down
 """
 import json, sys, urllib.request
 
-KEEP = ["anthropic", "openai", "google", "openrouter", "deepseek", "groq", "xai", "mistral", "togetherai", "cerebras", "fireworks-ai", "amazon-bedrock"]
+KEEP = ["anthropic", "openai", "google", "google-vertex", "openrouter", "deepseek", "groq", "xai", "mistral", "togetherai", "cerebras", "fireworks-ai", "amazon-bedrock"]
 
-# models.dev lists the AWS access-key variables for Bedrock; moco sends a Bedrock API key (a bearer token) instead.
-ENV_OVERRIDE = {"amazon-bedrock": ["AWS_BEARER_TOKEN_BEDROCK"]}
+# models.dev lists the AWS access-key variables for Bedrock and project/location/ADC vars for Vertex; moco uses API keys.
+ENV_OVERRIDE = {
+    "amazon-bedrock": ["AWS_BEARER_TOKEN_BEDROCK"],
+    "google-vertex": ["GOOGLE_VERTEX_API_KEY"],
+}
 
 def load(path):
     if path:
@@ -49,6 +52,8 @@ def trim(data, keep):
                 entry["status"] = m["status"]
             if m.get("release_date"):
                 entry["release_date"] = m["release_date"]
+            if (m.get("provider") or {}).get("npm"):
+                entry["provider"] = {"npm": m["provider"]["npm"]}
             if "input" in c and "output" in c:
                 entry["cost"] = {k: c[k] for k in ("input", "output", "cache_read", "cache_write") if k in c}
                 tiers = [
