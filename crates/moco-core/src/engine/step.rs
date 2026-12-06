@@ -186,9 +186,14 @@ impl Engine {
             system.push('\n');
         }
         let (effort, overlay) = self.request_extras(&session, &agent, &provider_id, &model_id);
-        // The stored list, so the model sees it even when its own todowrite calls are far back or were compacted
-        // away. In `tail`, after the cached prefix, so it can change without a cache miss.
-        let tail = if advertised.iter().any(|t| t.name() == "todowrite") { agent::todo_reminder(&self.store().todos(sid)?) } else { None };
+        // The stored list, so the model sees it when its own todowrite calls are far back (30 messages ≈ 15
+        // tool steps) or were compacted away. Omitted while a recent todowrite is already in `messages` so
+        // moving `tail` does not invalidate automatic prefix caches on every step.
+        let tail = if advertised.iter().any(|t| t.name() == "todowrite") && !has_recent_todowrite(&messages) {
+            agent::todo_reminder(&self.store().todos(sid)?)
+        } else {
+            None
+        };
         let mut req = Request {
             model: model_id.clone(),
             system,
@@ -596,6 +601,16 @@ fn changed_files(tool: &str, out: &ToolOutput, cwd: &std::path::Path) -> Vec<Pat
         "patch" => out.metadata["files"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter_map(|l| l.split_once(' ')).filter(|(op, _)| *op != "D").map(|(_, p)| abs(p)).collect(),
         _ => vec![],
     }
+}
+
+/// How many recent provider messages are checked for a `todowrite` call before re-injecting `todo_reminder`
+/// (~15 tool-call/result steps).
+const TODO_REMINDER_WINDOW: usize = 30;
+
+fn has_recent_todowrite(messages: &[crate::provider::ChatMessage]) -> bool {
+    messages.iter().rev().take(TODO_REMINDER_WINDOW).any(|m| {
+        m.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { name, .. } if name == "todowrite"))
+    })
 }
 
 /// The tool error a model gets for a call whose input was cut off or was not valid JSON. Nothing was run.
