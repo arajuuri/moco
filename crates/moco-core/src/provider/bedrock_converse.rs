@@ -9,16 +9,16 @@
 //! Bedrock remain untested live.
 //!
 //! Differences from the other adapters worth knowing:
-//! - Converse has no "tool choice: none". With `tools_disabled` the tools stay in the request (the history may contain
-//!   tool calls, which Bedrock only accepts together with a `toolConfig`) and a note at the very end of the final user
-//!   message asks the model not to call them.
+//! - Converse has no "tool choice: none". With `tools_disabled` (or a tool-less request whose history has tool calls,
+//!   such as compaction) `toolConfig` stays in the request (Bedrock only accepts `toolUse`/`toolResult` together with
+//!   a `toolConfig`) and a note at the very end of the final user message asks the model not to call them.
 //! - Reasoning is shown but not replayed: other models' reasoning is not meant to be sent back, and the signatures
 //!   Claude needs are out of scope for this adapter.
 //! - `cachePoint` blocks are sent only when `prompt_cache` is on, because not every model supports them.
 use super::eventstream::{Decoder, Frame};
 use super::*;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const PROVIDER: &str = "bedrock-converse";
 
@@ -142,6 +142,36 @@ fn convert_messages(req: &Request) -> Vec<Value> {
     out.into_iter().map(|(r, c)| json!({"role": if r == Role::User { "user" } else { "assistant" }, "content": c})).collect()
 }
 
+/// Converse rejects `toolUse` or `toolResult` blocks in `messages` unless `toolConfig` is defined.
+/// When a tool-less request (such as compaction) replays tool history, synthesize minimal specs for
+/// the referenced tools so Bedrock accepts the history.
+fn history_tool_specs(messages: &[ChatMessage]) -> Vec<Value> {
+    let mut names = BTreeSet::new();
+    let mut has_tool_block = false;
+    for m in messages {
+        for b in &m.content {
+            match b {
+                Block::ToolUse { name, .. } => {
+                    has_tool_block = true;
+                    names.insert(name.as_str());
+                }
+                Block::ToolResult { .. } => has_tool_block = true,
+                _ => {}
+            }
+        }
+    }
+    if !has_tool_block {
+        return vec![];
+    }
+    if names.is_empty() {
+        names.insert("tool");
+    }
+    names
+        .into_iter()
+        .map(|name| json!({"toolSpec": {"name": name, "description": "tool", "inputSchema": {"json": {"type": "object"}}}}))
+        .collect()
+}
+
 /// Request body. With `cache` on, up to four cache points are set, as for Anthropic: after the tools, after the system
 /// prompt, and after the last block of the final message and of the message three back (the end of the previous
 /// step's request). `Request::tail` goes after them.
@@ -155,8 +185,13 @@ pub fn build_body(req: &Request, cache: bool) -> Value {
             }
         }
     }
+    let mut tools: Vec<Value> = if !req.tools.is_empty() {
+        req.tools.iter().map(|t| json!({"toolSpec": {"name": t.name, "description": t.description, "inputSchema": {"json": t.schema}}})).collect()
+    } else {
+        history_tool_specs(&req.messages)
+    };
     let mut tail: Vec<String> = req.tail.iter().cloned().collect();
-    if req.tools_disabled && !req.tools.is_empty() {
+    if (req.tools_disabled || req.tools.is_empty()) && !tools.is_empty() {
         tail.push(NO_TOOLS_NOTE.to_string());
     }
     if !tail.is_empty() {
@@ -174,8 +209,7 @@ pub fn build_body(req: &Request, cache: bool) -> Value {
         }
         body["system"] = json!(system);
     }
-    if !req.tools.is_empty() {
-        let mut tools: Vec<Value> = req.tools.iter().map(|t| json!({"toolSpec": {"name": t.name, "description": t.description, "inputSchema": {"json": t.schema}}})).collect();
+    if !tools.is_empty() {
         if cache {
             tools.push(cache_point());
         }
@@ -572,6 +606,21 @@ mod tests {
         // A history that ends with the assistant gets the tail as a user message of its own.
         let r = Request { messages: vec![user("a"), ChatMessage { role: Role::Assistant, content: vec![Block::Text("x".into())] }], tail: Some("T".into()), ..Default::default() };
         assert_eq!(build_body(&r, false)["messages"][2], json!({"role": "user", "content": [{"text": "T"}]}));
+        // Plain text history without tools omits toolConfig.
+        assert!(build_body(&r, false).get("toolConfig").is_none());
+    }
+
+    #[test]
+    fn tool_less_request_with_tool_history_synthesizes_tool_config() {
+        let mut r = request();
+        r.tools.clear();
+        let b = build_body(&r, false);
+        let tools = b["toolConfig"]["tools"].as_array().expect("toolConfig must be present when messages have toolUse/toolResult");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["toolSpec"]["name"], "glob");
+        assert_eq!(tools[1]["toolSpec"]["name"], "read");
+        let last = b["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(last.last().unwrap(), &json!({"text": NO_TOOLS_NOTE}));
     }
 
     #[test]
