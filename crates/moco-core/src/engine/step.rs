@@ -186,9 +186,14 @@ impl Engine {
             system.push('\n');
         }
         let (effort, overlay) = self.request_extras(&session, &agent, &provider_id, &model_id);
-        // The stored list, so the model sees it even when its own todowrite calls are far back or were compacted
-        // away. In `tail`, after the cached prefix, so it can change without a cache miss.
-        let tail = if advertised.iter().any(|t| t.name() == "todowrite") { agent::todo_reminder(&self.store().todos(sid)?) } else { None };
+        // The stored list, so the model sees it when its own todowrite calls are far back or were compacted
+        // away. Sent on a single step every `TODO_REMINDER_WINDOW` messages so `tail` does not keep moving
+        // forward on every step and break automatic prefix caching.
+        let tail = if advertised.iter().any(|t| t.name() == "todowrite") && should_remind_todos(&messages) {
+            agent::todo_reminder(&self.store().todos(sid)?)
+        } else {
+            None
+        };
         let mut req = Request {
             model: model_id.clone(),
             system,
@@ -595,6 +600,22 @@ fn changed_files(tool: &str, out: &ToolOutput, cwd: &std::path::Path) -> Vec<Pat
         "edit" | "write" => out.metadata["path"].as_str().map(abs).into_iter().collect(),
         "patch" => out.metadata["files"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter_map(|l| l.split_once(' ')).filter(|(op, _)| *op != "D").map(|(_, p)| abs(p)).collect(),
         _ => vec![],
+    }
+}
+
+/// How many provider messages elapse between periodic `todo_reminder` injections (~15 tool-call/result steps).
+const TODO_REMINDER_WINDOW: usize = 30;
+
+fn should_remind_todos(messages: &[crate::provider::ChatMessage]) -> bool {
+    let last_tw = messages.iter().rposition(|m| {
+        m.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { name, .. } if name == "todowrite"))
+    });
+    match last_tw {
+        Some(idx) => {
+            let distance = messages.len() - 1 - idx;
+            distance >= TODO_REMINDER_WINDOW && (distance % TODO_REMINDER_WINDOW) < 2
+        }
+        None => (messages.len().saturating_sub(1) % TODO_REMINDER_WINDOW) < 2,
     }
 }
 

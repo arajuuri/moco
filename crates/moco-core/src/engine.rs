@@ -2933,8 +2933,8 @@ mod tests {
             assert_eq!(reqs.len(), 3);
             let tail = reqs[0].tail.clone().unwrap_or_else(|| panic!("{agent}: no reminder"));
             assert!(tail.contains("- [in_progress] write tests\n- [pending] ship\n- [completed] plan\n"), "{tail}");
+            assert!(reqs[1..].iter().all(|r| r.tail.is_none()), "{agent}: subsequent steps omit the reminder until the window");
             for w in reqs.windows(2) {
-                assert_eq!(w[1].tail.as_deref(), Some(tail.as_str()), "{agent}: an unchanged list gives the same tail");
                 assert_eq!(w[0].system, w[1].system, "{agent}: system prompt");
                 assert_eq!(w[0].tools, w[1].tools, "{agent}: tools");
                 assert_eq!(&w[1].messages[..w[0].messages.len()], &w[0].messages[..], "{agent}: earlier messages");
@@ -2957,7 +2957,7 @@ mod tests {
     }
 
     #[test]
-    fn a_todowrite_in_the_turn_changes_only_the_tail() {
+    fn a_recent_todowrite_omits_the_tail_to_keep_prefixes_stable() {
         let f = fixture(vec![
             tool_call("t1", "read", json!({"path":"a.txt"})),
             tool_call("t2", "todowrite", json!({"todos":[{"content":"a","status":"in_progress"}]})),
@@ -2969,11 +2969,33 @@ mod tests {
         f.say("go");
         assert_eq!(f.run(&TestUi::default()), RunOutcome::Idle);
         let reqs = f.fake.requests.lock().unwrap();
-        let tails: Vec<bool> = reqs.iter().map(|r| r.tail.as_deref().is_some_and(|t| t.contains("[in_progress] a"))).collect();
-        assert_eq!(tails, [false, false, true, true, false], "no list, then the list, then finished");
+        assert!(reqs.iter().all(|r| r.tail.is_none()), "recent todowrite is already in messages");
         for w in reqs.windows(2) {
-            assert_eq!(&w[1].messages[..w[0].messages.len()], &w[0].messages[..], "the cached prefix never changes");
+            let prev = w[0].messages_with_tail();
+            let next = w[1].messages_with_tail();
+            assert_eq!(&next[..prev.len()], &prev[..], "the cached prefix never changes");
         }
+    }
+
+    #[test]
+    fn todo_reminder_returns_when_todowrite_falls_outside_the_recent_window() {
+        let mut steps = vec![tool_call("t0", "todowrite", json!({"todos":[{"content":"a","status":"in_progress"}]}))];
+        for i in 1..=16 {
+            steps.push(tool_call(&format!("r{i}"), "read", json!({"path":"a.txt"})));
+        }
+        steps.push(text("done"));
+        let f = fixture(steps);
+        f.file("a.txt", "x\n");
+        f.say("go");
+        assert_eq!(f.run(&TestUi::default()), RunOutcome::Idle);
+        let reqs = f.fake.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 18);
+        // Step 0 is the initial prompt (todos still empty); steps 1..=15 have `todowrite` at index 1 within
+        // the 30-message window (`distance <= 29`); step 16 (`distance == 31`) sends a single reminder,
+        // and step 17 (`distance == 33`) omits it again so caching resumes.
+        assert!(reqs[..16].iter().all(|r| r.tail.is_none()));
+        assert!(reqs[16].tail.as_deref().is_some_and(|t| t.contains("[in_progress] a")));
+        assert!(reqs[17].tail.is_none());
     }
 
     fn write_call(id: &str, path: &str, content: &str) -> Event {
