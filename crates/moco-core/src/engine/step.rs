@@ -186,10 +186,10 @@ impl Engine {
             system.push('\n');
         }
         let (effort, overlay) = self.request_extras(&session, &agent, &provider_id, &model_id);
-        // The stored list, so the model sees it when its own todowrite calls are far back (30 messages ≈ 15
-        // tool steps) or were compacted away. Omitted while a recent todowrite is already in `messages` so
-        // moving `tail` does not invalidate automatic prefix caches on every step.
-        let tail = if advertised.iter().any(|t| t.name() == "todowrite") && !has_recent_todowrite(&messages) {
+        // The stored list, so the model sees it when its own todowrite calls are far back or were compacted
+        // away. Sent on a single step every `TODO_REMINDER_WINDOW` messages so `tail` does not keep moving
+        // forward on every step and break automatic prefix caching.
+        let tail = if advertised.iter().any(|t| t.name() == "todowrite") && should_remind_todos(&messages) {
             agent::todo_reminder(&self.store().todos(sid)?)
         } else {
             None
@@ -603,14 +603,20 @@ fn changed_files(tool: &str, out: &ToolOutput, cwd: &std::path::Path) -> Vec<Pat
     }
 }
 
-/// How many recent provider messages are checked for a `todowrite` call before re-injecting `todo_reminder`
-/// (~15 tool-call/result steps).
+/// How many provider messages elapse between periodic `todo_reminder` injections (~15 tool-call/result steps).
 const TODO_REMINDER_WINDOW: usize = 30;
 
-fn has_recent_todowrite(messages: &[crate::provider::ChatMessage]) -> bool {
-    messages.iter().rev().take(TODO_REMINDER_WINDOW).any(|m| {
+fn should_remind_todos(messages: &[crate::provider::ChatMessage]) -> bool {
+    let last_tw = messages.iter().rposition(|m| {
         m.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { name, .. } if name == "todowrite"))
-    })
+    });
+    match last_tw {
+        Some(idx) => {
+            let distance = messages.len() - 1 - idx;
+            distance >= TODO_REMINDER_WINDOW && (distance % TODO_REMINDER_WINDOW) < 2
+        }
+        None => (messages.len().saturating_sub(1) % TODO_REMINDER_WINDOW) < 2,
+    }
 }
 
 /// The tool error a model gets for a call whose input was cut off or was not valid JSON. Nothing was run.
