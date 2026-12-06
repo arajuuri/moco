@@ -11,6 +11,7 @@ pub mod registry;
 pub mod retry;
 #[cfg(test)]
 pub(crate) mod testserver;
+pub mod vertex;
 
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;

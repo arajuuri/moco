@@ -507,7 +507,7 @@ impl Engine {
     pub fn effort_levels(&self, provider_id: &str, model_id: &str) -> Vec<String> {
         let cat = &self.cfg.catalog;
         let model = cat.model(provider_id, model_id);
-        let mut v = match cat.providers.get(provider_id).and_then(|p| p.protocol()) {
+        let mut v = match cat.protocol_for(provider_id, model_id) {
             Some(proto) => crate::provider::effort::variants(proto, provider_id, model_id, model.is_some_and(|m| m.reasoning)),
             None => vec![],
         };

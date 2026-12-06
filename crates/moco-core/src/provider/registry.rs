@@ -1,5 +1,5 @@
 //! Builds a client for every catalog provider that has credentials.
-use super::{anthropic::Anthropic, bedrock_converse::BedrockConverse, gemini::Gemini, openai_chat::OpenAiChat, openai_responses::OpenAiResponses, Provider};
+use super::{anthropic::Anthropic, bedrock_converse::BedrockConverse, gemini::Gemini, openai_chat::OpenAiChat, openai_responses::OpenAiResponses, vertex::Vertex, Provider};
 use crate::auth;
 use crate::catalog::{Catalog, Protocol, ProviderInfo};
 use std::collections::HashMap;
@@ -40,6 +40,10 @@ pub fn build(catalog: &Catalog, app_dir: &Path) -> HashMap<String, Box<dyn Provi
                 client.prompt_cache = p.prompt_cache.unwrap_or(false);
                 Box::new(client)
             }
+            Some(Protocol::Vertex) => {
+                let openai_models = p.models.iter().filter(|(_, m)| p.model_protocol(m) == Some(Protocol::OpenAiChat)).map(|(id, _)| id.clone()).collect();
+                Box::new(Vertex::new(key, p.base_url().unwrap_or_default(), p.vertex_openai_base_url(), p.headers.clone(), openai_models))
+            }
             None => continue,
         };
         out.insert(id.clone(), Box::new(super::Logged::new(id, client)));
@@ -79,6 +83,9 @@ mod tests {
         // Bedrock is connected by its bearer key alone: the endpoint comes from the region.
         std::fs::write(dir.join("auth.json"), r#"{"amazon-bedrock":{"key":"ABSK-x"}}"#).unwrap();
         assert!(build(&Catalog::embedded(), &dir).contains_key("amazon-bedrock"));
+        // Vertex is connected by its API key alone: Express Mode endpoints are built-in.
+        std::fs::write(dir.join("auth.json"), r#"{"google-vertex":{"key":"vk"}}"#).unwrap();
+        assert!(build(&Catalog::embedded(), &dir).contains_key("google-vertex"));
         std::fs::write(dir.join("auth.json"), "{}").unwrap();
         assert!(!build(&Catalog::embedded(), &dir).contains_key("amazon-bedrock") || std::env::var("AWS_BEARER_TOKEN_BEDROCK").is_ok());
         let _ = std::fs::remove_dir_all(dir);

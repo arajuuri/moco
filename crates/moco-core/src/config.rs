@@ -68,8 +68,10 @@ pub struct ProviderConfig {
     /// Set `false` to stop sending `cache_control` markers (Anthropic protocol; default on). Bedrock sends `cachePoint`
     /// blocks only when this is `true` (not every model supports them).
     pub prompt_cache: Option<bool>,
-    /// AWS region (Bedrock only; user config only, since it picks the host the key goes to).
+    /// Region (Bedrock and Vertex; user config only, since it picks the host the key goes to).
     pub region: Option<String>,
+    /// Google Cloud project (Vertex only; user config only).
+    pub project: Option<String>,
     /// Applied to every request to this provider (before the model's own).
     pub request: Option<RequestOverlay>,
 }
@@ -688,7 +690,7 @@ pub fn discover(app_dir: &Path, cwd: &Path) -> Vec<PathBuf> {
 /// `request` (and a model's `request` and `variants`) merge headers and body fields into every request, which can
 /// switch on server-side tools that send the conversation elsewhere (e.g. Anthropic's `mcp_servers`), so they are
 /// the user's to set too.
-const USER_ONLY_PROVIDER_KEYS: &[&str] = &["base_url", "env", "protocol", "headers", "request", "region"];
+const USER_ONLY_PROVIDER_KEYS: &[&str] = &["base_url", "env", "protocol", "headers", "request", "region", "project"];
 const USER_ONLY_MODEL_KEYS: &[&str] = &["request", "variants"];
 
 fn user_only(path: &Path, key: &str) -> String {
@@ -1063,22 +1065,69 @@ fn save_user_model_key(app_dir: &Path, key: &str, model: &str) -> Result<PathBuf
     save_user_top_level_value(app_dir, key, &Value::String(model.to_string()))
 }
 
-fn save_user_top_level_value(app_dir: &Path, key: &str, value: &Value) -> Result<PathBuf, String> {
+/// Persist `project` and/or `region` under `providers.<provider>` in the user's config file
+/// (`<app_dir>/config/moco.jsonc`, or existing `moco.json`), preserving other providers, settings, and comments.
+pub fn save_provider_settings(app_dir: &Path, provider: &str, project: Option<&str>, region: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(p) = project {
+        if !crate::catalog::valid_region(p) {
+            return Err(format!("invalid project '{p}' (use lowercase letters, digits, and hyphens)"));
+        }
+    }
+    if let Some(r) = region {
+        if !crate::catalog::valid_region(r) {
+            return Err(format!("invalid region '{r}' (use lowercase letters, digits, and hyphens)"));
+        }
+    }
+    let path = user_config_path(app_dir);
+    let existing = read_user_config_text(&path)?;
+    let mut providers = if existing.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        let parsed: Value = serde_json::from_str(&strip_jsonc(&existing)).map_err(|e| format!("{}: not valid JSONC: {e}", path.display()))?;
+        match parsed.get("providers") {
+            Some(Value::Object(m)) => m.clone(),
+            Some(_) => return Err(format!("{}: \"providers\" must be a JSON object", path.display())),
+            None => serde_json::Map::new(),
+        }
+    };
+    let mut entry = match providers.get(provider) {
+        Some(Value::Object(m)) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if let Some(p) = project {
+        entry.insert("project".into(), Value::String(p.to_string()));
+    }
+    if let Some(r) = region {
+        entry.insert("region".into(), Value::String(r.to_string()));
+    }
+    providers.insert(provider.to_string(), Value::Object(entry));
+    let updated = set_top_level_value(&existing, "providers", &Value::Object(providers)).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::auth::write_private(&path, updated.as_bytes()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn user_config_path(app_dir: &Path) -> PathBuf {
     let dir = app_dir.join("config");
     let jsonc = dir.join("moco.jsonc");
     let json = dir.join("moco.json");
-    let path = if jsonc.exists() {
+    if jsonc.exists() || !json.exists() {
         jsonc
-    } else if json.exists() {
-        json
     } else {
-        jsonc
-    };
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
-    };
+        json
+    }
+}
+
+fn read_user_config_text(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+    }
+}
+
+fn save_user_top_level_value(app_dir: &Path, key: &str, value: &Value) -> Result<PathBuf, String> {
+    let path = user_config_path(app_dir);
+    let existing = read_user_config_text(&path)?;
     let updated = set_top_level_value(&existing, key, value).map_err(|e| format!("{}: {e}", path.display()))?;
     crate::auth::write_private(&path, updated.as_bytes()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(path)
@@ -1931,6 +1980,15 @@ mod tests {
         let cfg = load(&app, &app).config;
         assert_eq!(cfg.model.as_deref(), Some("google/gemini-3.8-flash"));
         assert_eq!(cfg.small_model.as_deref(), Some("openai/gpt-5-mini"));
+
+        // 7. save_provider_settings merges project/region while keeping other providers and settings.
+        save_provider_settings(&app, "amazon-bedrock", None, Some("eu-west-1")).unwrap();
+        save_provider_settings(&app, "google-vertex", Some("my-proj-1"), Some("us-central1")).unwrap();
+        let cfg = load(&app, &app).config;
+        assert_eq!(cfg.providers["amazon-bedrock"].region.as_deref(), Some("eu-west-1"));
+        assert_eq!(cfg.providers["google-vertex"].project.as_deref(), Some("my-proj-1"));
+        assert_eq!(cfg.providers["google-vertex"].region.as_deref(), Some("us-central1"));
+        assert!(save_provider_settings(&app, "google-vertex", Some("evil.com/x"), None).is_err());
 
         let _ = std::fs::remove_dir_all(app);
     }

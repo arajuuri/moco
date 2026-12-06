@@ -51,6 +51,12 @@ pub struct Modalities {
     pub output: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelProvider {
+    pub npm: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Model {
@@ -66,6 +72,8 @@ pub struct Model {
     pub release_date: Option<String>,
     pub limit: Limit,
     pub cost: Option<Cost>,
+    /// Optional per-model protocol package from models.dev (e.g. MaaS models inside `google-vertex`).
+    pub provider: Option<ModelProvider>,
     /// From config (`providers.<id>.models.<m>.request` / `.variants`).
     #[serde(skip)]
     pub request: Option<crate::config::RequestOverlay>,
@@ -98,9 +106,12 @@ pub struct ProviderInfo {
     /// Anthropic prompt caching (`cache_control` markers); `None` means on.
     #[serde(skip)]
     pub prompt_cache: Option<bool>,
-    /// AWS region for Bedrock (config `region`); without it `AWS_REGION`, `AWS_DEFAULT_REGION`, then `us-east-1`.
+    /// Region for Bedrock or Vertex (config `region`); Bedrock defaults to `AWS_REGION`/`AWS_DEFAULT_REGION`/`us-east-1`.
     #[serde(skip)]
     pub region: Option<String>,
+    /// Google Cloud project for Vertex (config `project`); when unset, uses Vertex Express Mode endpoints.
+    #[serde(skip)]
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,12 +125,14 @@ pub enum Protocol {
     Gemini,
     /// Amazon Bedrock Converse (bearer API key). Verified live on Lion and Mojave (#4).
     BedrockConverse,
+    /// Google Vertex AI (Express Mode API key, Gemini + OpenAI-compatible MaaS). Verified live on macOS 10.7.5 (#3).
+    Vertex,
 }
 
 impl Protocol {
     /// Written from documentation and tested against local servers only.
     pub fn experimental(self) -> bool {
-        // OpenAI Responses (archive#185), Gemini (archive#181) and Bedrock Converse (#4) are verified live.
+        // OpenAI Responses (archive#185), Gemini (archive#181), Bedrock Converse (#4) and Vertex (#3) are verified live.
         let _ = self;
         false
     }
@@ -128,10 +141,14 @@ impl Protocol {
 /// The provider id models.dev uses for Bedrock.
 pub const BEDROCK: &str = "amazon-bedrock";
 const BEDROCK_DEFAULT_REGION: &str = "us-east-1";
+/// The provider id models.dev uses for Vertex AI.
+pub const GOOGLE_VERTEX: &str = "google-vertex";
+const VERTEX_EXPRESS_GEMINI_BASE: &str = "https://aiplatform.googleapis.com/v1/publishers/google";
+const VERTEX_EXPRESS_OPENAI_BASE: &str = "https://aiplatform.googleapis.com/v1/projects/global/locations/global/endpoints/openapi";
 
-/// A region name as AWS writes them (`us-east-1`, `eu-central-2`, `us-gov-west-1`); anything else could change the host
-/// the key is sent to.
-fn valid_region(r: &str) -> bool {
+/// A region or GCP project name (`us-east-1`, `global`, `my-project-123`); anything else could change the host
+/// or path the key is sent to.
+pub fn valid_region(r: &str) -> bool {
     !r.is_empty() && r.len() <= 30 && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !r.starts_with('-') && !r.ends_with('-')
 }
 
@@ -147,22 +164,46 @@ const DEFAULT_BASE: &[(&str, &str)] = &[
     ("deepinfra", "https://api.deepinfra.com/v1/openai"),
 ];
 
+fn npm_protocol(provider_id: &str, npm: &str) -> Option<Protocol> {
+    match npm {
+        "@ai-sdk/anthropic" => Some(Protocol::Anthropic),
+        "@ai-sdk/google" => Some(Protocol::Gemini),
+        "@ai-sdk/amazon-bedrock" => Some(Protocol::BedrockConverse),
+        "@ai-sdk/google-vertex" => Some(Protocol::Vertex),
+        // OpenAI's own API only: GPT-6-era models refuse function tools with reasoning on /chat/completions and
+        // codex models are not served there at all (archive#185). Other `@ai-sdk/openai` providers stay on Chat.
+        "@ai-sdk/openai" if provider_id == "openai" => Some(Protocol::OpenAiResponses),
+        "@ai-sdk/openai-compatible" | "@ai-sdk/openai" | "@openrouter/ai-sdk-provider" | "@ai-sdk/groq" | "@ai-sdk/xai" | "@ai-sdk/mistral"
+        | "@ai-sdk/cerebras" | "@ai-sdk/togetherai" | "@ai-sdk/deepinfra" => Some(Protocol::OpenAiChat),
+        _ => None,
+    }
+}
+
+fn model_protocol_with(provider_id: &str, provider_protocol: Option<Protocol>, model: &Model) -> Option<Protocol> {
+    if let Some(npm) = model.provider.as_ref().and_then(|p| p.npm.as_deref()) {
+        return match npm_protocol(provider_id, npm) {
+            Some(Protocol::Vertex) => Some(Protocol::Gemini),
+            other => other,
+        };
+    }
+    match provider_protocol? {
+        Protocol::Vertex => Some(Protocol::Gemini),
+        other => Some(other),
+    }
+}
+
 impl ProviderInfo {
     pub fn protocol(&self) -> Option<Protocol> {
         if let Some(p) = self.protocol_override {
             return Some(p);
         }
-        match self.npm.as_deref()? {
-            "@ai-sdk/anthropic" => Some(Protocol::Anthropic),
-            "@ai-sdk/google" => Some(Protocol::Gemini),
-            "@ai-sdk/amazon-bedrock" => Some(Protocol::BedrockConverse),
-            // OpenAI's own API only: GPT-6-era models refuse function tools with reasoning on /chat/completions and
-            // codex models are not served there at all (archive#185). Other `@ai-sdk/openai` providers stay on Chat.
-            "@ai-sdk/openai" if self.id == "openai" => Some(Protocol::OpenAiResponses),
-            "@ai-sdk/openai-compatible" | "@ai-sdk/openai" | "@openrouter/ai-sdk-provider" | "@ai-sdk/groq" | "@ai-sdk/xai" | "@ai-sdk/mistral"
-            | "@ai-sdk/cerebras" | "@ai-sdk/togetherai" | "@ai-sdk/deepinfra" => Some(Protocol::OpenAiChat),
-            _ => None,
-        }
+        npm_protocol(&self.id, self.npm.as_deref()?)
+    }
+
+    /// Effective wire protocol for a specific model on this provider. Models on `google-vertex` can override the
+    /// provider's protocol (e.g. MaaS models use OpenAI-compatible Chat Completions; Gemini models use Gemini).
+    pub fn model_protocol(&self, model: &Model) -> Option<Protocol> {
+        model_protocol_with(&self.id, self.protocol(), model)
     }
 
     /// The Bedrock runtime endpoint of the configured region. Region names are checked, so a malformed one (from the
@@ -173,9 +214,36 @@ impl ProviderInfo {
         crate::provider::bedrock_converse::BedrockConverse::base_url_for_region(region.as_deref().unwrap_or(BEDROCK_DEFAULT_REGION))
     }
 
+    /// Vertex `(gemini_base_url, openai_base_url)` from configured `project`/`region` (or `GOOGLE_CLOUD_PROJECT` /
+    /// `GOOGLE_CLOUD_LOCATION`), or Express Mode defaults.
+    pub fn vertex_urls(&self) -> (String, String) {
+        let env = |n: &str| std::env::var(n).ok();
+        let proj = [self.project.clone(), env("GOOGLE_CLOUD_PROJECT")].into_iter().flatten().find(|p| valid_region(p.trim())).map(|p| p.trim().to_string());
+        if let Some(proj) = proj {
+            let region = [self.region.clone(), env("GOOGLE_CLOUD_LOCATION")].into_iter().flatten().find(|r| valid_region(r.trim())).map(|r| r.trim().to_string()).unwrap_or_else(|| "global".into());
+            let host = if region == "global" { "aiplatform.googleapis.com".to_string() } else { format!("{region}-aiplatform.googleapis.com") };
+            (
+                format!("https://{host}/v1/projects/{proj}/locations/{region}/publishers/google"),
+                format!("https://{host}/v1/projects/{proj}/locations/{region}/endpoints/openapi"),
+            )
+        } else {
+            (VERTEX_EXPRESS_GEMINI_BASE.to_string(), VERTEX_EXPRESS_OPENAI_BASE.to_string())
+        }
+    }
+
     pub fn base_url(&self) -> Option<String> {
-        let b = self.api.clone().or_else(|| DEFAULT_BASE.iter().find(|(id, _)| *id == self.id).map(|(_, u)| u.to_string())).or_else(|| (self.id == BEDROCK).then(|| self.bedrock_url()));
+        let b = self
+            .api
+            .clone()
+            .or_else(|| DEFAULT_BASE.iter().find(|(id, _)| *id == self.id).map(|(_, u)| u.to_string()))
+            .or_else(|| (self.id == BEDROCK).then(|| self.bedrock_url()))
+            .or_else(|| (self.id == GOOGLE_VERTEX).then(|| self.vertex_urls().0));
         b.map(|u| u.trim_end_matches('/').to_string())
+    }
+
+    /// Base URL for Vertex OpenAI-compatible MaaS models (explicit `base_url` if set, else the Vertex OpenAPI URL).
+    pub fn vertex_openai_base_url(&self) -> String {
+        self.api.as_deref().map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| self.vertex_urls().1)
     }
 }
 
@@ -390,7 +458,9 @@ impl Catalog {
     pub fn keep_usable(&mut self) {
         self.providers.retain(|_, p| p.protocol().is_some() && (p.base_url().is_some() || p.protocol() == Some(Protocol::Anthropic)));
         for p in self.providers.values_mut() {
-            p.models.retain(|_, m| m.limit.context > 0 && m.tool_call != Some(false) && !m.is_deprecated() && m.outputs_text());
+            let pid = p.id.clone();
+            let proto = p.protocol();
+            p.models.retain(|_, m| m.limit.context > 0 && m.tool_call != Some(false) && !m.is_deprecated() && m.outputs_text() && model_protocol_with(&pid, proto, m).is_some());
         }
         self.providers.retain(|_, p| !p.models.is_empty());
     }
@@ -418,7 +488,7 @@ impl Catalog {
                 continue;
             }
             for m in p.models.values() {
-                if m.tool_call == Some(false) || m.is_deprecated() || !m.outputs_text() {
+                if m.tool_call == Some(false) || m.is_deprecated() || !m.outputs_text() || p.model_protocol(m).is_none() {
                     continue;
                 }
                 if let (Some(cut), Some(date)) = (cutoff.as_deref(), m.release_date.as_deref()) {
@@ -456,6 +526,11 @@ impl Catalog {
                     if let Some(c) = &m.cost {
                         v["cost"] = serde_json::to_value(c).unwrap_or_default();
                     }
+                    if let Some(mp) = &m.provider {
+                        if let Some(npm) = &mp.npm {
+                            v["provider"] = serde_json::json!({"npm": npm});
+                        }
+                    }
                     (mid.clone(), v)
                 })
                 .collect();
@@ -475,12 +550,28 @@ impl Catalog {
         self.providers.get(provider)?.models.get(model)
     }
 
+    /// Effective wire protocol for `provider`/`model`, accounting for per-model overrides (such as MaaS models on
+    /// `google-vertex`).
+    pub fn protocol_for(&self, provider: &str, model: &str) -> Option<Protocol> {
+        let p = self.providers.get(provider)?;
+        match p.models.get(model) {
+            Some(m) => p.model_protocol(m),
+            None => match p.protocol()? {
+                Protocol::Vertex => Some(Protocol::Gemini),
+                other => Some(other),
+            },
+        }
+    }
+
     /// Environment variables moco may read for provider API keys (and external classifiers such as TypeSafe Jev).
     pub fn key_env_vars(&self) -> Vec<String> {
         let mut vars: Vec<String> = self.providers.values().flat_map(|p| crate::auth::env_names_for(&p.id, &p.env)).collect();
         vars.push("TYPESAFE_API_KEY".into());
-        // Whatever credentials AWS tools read, so none of them reaches a shell command or the log.
-        vars.extend(["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"].map(String::from));
+        // Whatever credentials AWS/Google tools read, so none of them reaches a shell command or the log.
+        vars.extend(
+            ["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GOOGLE_VERTEX_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"]
+                .map(String::from),
+        );
         vars
     }
 
@@ -508,6 +599,7 @@ impl Catalog {
                 Some("openai-responses") => p.protocol_override = Some(Protocol::OpenAiResponses),
                 Some("gemini") => p.protocol_override = Some(Protocol::Gemini),
                 Some("bedrock-converse") => p.protocol_override = Some(Protocol::BedrockConverse),
+                Some("vertex") => p.protocol_override = Some(Protocol::Vertex),
                 _ if is_new => p.protocol_override = Some(Protocol::OpenAiChat),
                 _ => {}
             }
@@ -517,6 +609,9 @@ impl Catalog {
             }
             if pc.region.is_some() {
                 p.region = pc.region.clone();
+            }
+            if pc.project.is_some() {
+                p.project = pc.project.clone();
             }
             if pc.request.is_some() {
                 p.request = pc.request.clone();
@@ -693,6 +788,42 @@ mod tests {
     }
 
     #[test]
+    fn vertex_is_a_built_in_provider_with_per_model_protocols() {
+        let mut c = Catalog::embedded();
+        let v = &c.providers[GOOGLE_VERTEX];
+        assert_eq!(v.protocol(), Some(Protocol::Vertex));
+        assert!(!v.protocol().unwrap().experimental());
+        assert_eq!(v.env, ["GOOGLE_VERTEX_API_KEY"]);
+        assert_eq!(v.base_url().as_deref(), Some("https://aiplatform.googleapis.com/v1/publishers/google"));
+        assert_eq!(v.vertex_openai_base_url(), "https://aiplatform.googleapis.com/v1/projects/global/locations/global/endpoints/openapi");
+
+        // Per-model protocol dispatch: Gemini models use Gemini, MaaS models use OpenAiChat, Claude models are dropped.
+        assert_eq!(c.protocol_for(GOOGLE_VERTEX, "gemini-3.8-flash"), Some(Protocol::Gemini));
+        assert_eq!(c.protocol_for(GOOGLE_VERTEX, "meta/llama-4-maverick-17b-128e-instruct-maas"), Some(Protocol::OpenAiChat));
+        assert_eq!(c.protocol_for(GOOGLE_VERTEX, "mistral-medium-3"), Some(Protocol::OpenAiChat));
+        c.keep_usable();
+        assert!(c.model(GOOGLE_VERTEX, "gemini-3.8-flash").is_some());
+        assert!(c.model(GOOGLE_VERTEX, "meta/llama-4-maverick-17b-128e-instruct-maas").is_some());
+        assert!(!c.providers[GOOGLE_VERTEX].models.keys().any(|k| k.starts_with("claude-")), "Claude on Vertex is out of scope");
+
+        // Configured project and region build regional/global Vertex URLs; malformed values fall back safely.
+        c.apply_config(&BTreeMap::from([(
+            GOOGLE_VERTEX.to_string(),
+            crate::config::ProviderConfig { project: Some("my-proj-1".into()), region: Some("us-central1".into()), ..Default::default() },
+        )]));
+        assert_eq!(c.providers[GOOGLE_VERTEX].base_url().as_deref(), Some("https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj-1/locations/us-central1/publishers/google"));
+        assert_eq!(c.providers[GOOGLE_VERTEX].vertex_openai_base_url(), "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj-1/locations/us-central1/endpoints/openapi");
+
+        let bad = ProviderInfo { id: GOOGLE_VERTEX.into(), project: Some("evil.com/x".into()), ..Default::default() };
+        assert_eq!(bad.base_url().as_deref(), Some("https://aiplatform.googleapis.com/v1/publishers/google"));
+
+        let vars = Catalog::embedded().key_env_vars();
+        for k in ["GOOGLE_VERTEX_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
+            assert!(vars.contains(&k.to_string()), "{k}");
+        }
+    }
+
+    #[test]
     fn protocol_selection_defaults_and_opt_ins() {
         let mut c = Catalog::embedded();
         assert_eq!(c.providers["openai"].protocol(), Some(Protocol::OpenAiResponses), "OpenAI's own API uses Responses by default (archive#185)");
@@ -783,7 +914,7 @@ mod tests {
     fn keep_usable_drops_unsupported_providers_and_models() {
         let mut c = Catalog::parse(
             r#"{"ok":{"npm":"@ai-sdk/openai-compatible","api":"http://x/v1","models":{"a":{"limit":{"context":10},"tool_call":true},"b":{"limit":{"context":10},"tool_call":false},"c":{"limit":{"context":0}},"d":{"limit":{"context":5}}}},
-                "weird":{"npm":"@ai-sdk/google-vertex","api":"http://y","models":{"a":{"limit":{"context":10}}}},
+                "weird":{"npm":"@ai-sdk/google-vertex/anthropic","api":"http://y","models":{"a":{"limit":{"context":10}}}},
                 "noapi":{"npm":"@ai-sdk/openai-compatible","models":{"a":{"limit":{"context":10}}}},
                 "onlybad":{"npm":"@ai-sdk/openai-compatible","api":"http://z","models":{"a":{"limit":{"context":10},"tool_call":false}}}}"#,
         )
