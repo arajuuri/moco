@@ -1,6 +1,8 @@
 //! Provider abstraction: neutral request/stream types; one adapter per wire protocol.
 pub mod anthropic;
+pub mod bedrock_converse;
 pub mod effort;
+pub mod eventstream;
 pub mod fake;
 pub mod gemini;
 pub mod openai_chat;
@@ -319,6 +321,8 @@ enum Msg {
     Status(u16, Option<u64>, String),
     Failed(ProviderError),
     Line(String),
+    /// A piece of a binary body (see `open_bytes`).
+    Bytes(Vec<u8>),
     Eof,
 }
 
@@ -356,7 +360,29 @@ pub(crate) fn open_lines(
     cancel: &AtomicBool,
     classify: impl Fn(u16, &str, Option<u64>) -> ProviderError,
 ) -> Result<Lines, ProviderError> {
-    use std::io::BufRead;
+    open(provider, call, body, cancel, classify, false)
+}
+
+/// Like `open_lines`, for a binary response body (AWS event-stream): read it with `Lines::next_chunk`.
+pub(crate) fn open_bytes(
+    provider: &'static str,
+    call: ureq::Request,
+    body: String,
+    cancel: &AtomicBool,
+    classify: impl Fn(u16, &str, Option<u64>) -> ProviderError,
+) -> Result<Lines, ProviderError> {
+    open(provider, call, body, cancel, classify, true)
+}
+
+fn open(
+    provider: &'static str,
+    call: ureq::Request,
+    body: String,
+    cancel: &AtomicBool,
+    classify: impl Fn(u16, &str, Option<u64>) -> ProviderError,
+    raw: bool,
+) -> Result<Lines, ProviderError> {
+    use std::io::{BufRead, Read};
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let resp = match call.send_string(&body) {
@@ -385,17 +411,24 @@ pub(crate) fn open_lines(
             return;
         }
         let mut reader = std::io::BufReader::new(resp.into_reader());
+        let mut chunk = vec![0u8; 8192];
         loop {
             let mut line = String::new();
-            let msg = match reader.read_line(&mut line) {
+            let read = if raw {
+                reader.read(&mut chunk)
+            } else {
+                reader.read_line(&mut line)
+            };
+            let msg = match read {
                 Ok(0) => Msg::Eof,
+                Ok(n) if raw => Msg::Bytes(chunk[..n].to_vec()),
                 Ok(_) => Msg::Line(line),
                 Err(e) => {
                     let kind = if e.kind() == std::io::ErrorKind::TimedOut { TransportKind::Timeout } else { TransportKind::Other };
                     Msg::Failed(ProviderError::Transport { kind, message: format!("stream read failed: {e}") })
                 }
             };
-            let last = !matches!(msg, Msg::Line(_));
+            let last = !matches!(msg, Msg::Line(_) | Msg::Bytes(_));
             if tx.send(msg).is_err() || last {
                 return;
             }
@@ -408,7 +441,7 @@ pub(crate) fn open_lines(
             Err(classify(code, &text, ra))
         }
         Msg::Failed(e) => Err(e),
-        Msg::Line(_) | Msg::Eof => Err(ProviderError::Transport { kind: TransportKind::Other, message: "unexpected response state".into() }),
+        Msg::Line(_) | Msg::Bytes(_) | Msg::Eof => Err(ProviderError::Transport { kind: TransportKind::Other, message: "unexpected response state".into() }),
     }
 }
 
@@ -419,7 +452,17 @@ impl Lines {
             Msg::Line(l) => Ok(Some(l)),
             Msg::Eof => Ok(None),
             Msg::Failed(e) => Err(e),
-            Msg::Head | Msg::Status(..) => Err(ProviderError::Transport { kind: TransportKind::Other, message: "unexpected response state".into() }),
+            Msg::Head | Msg::Status(..) | Msg::Bytes(_) => Err(ProviderError::Transport { kind: TransportKind::Other, message: "unexpected response state".into() }),
+        }
+    }
+
+    /// The next piece of a binary body, `None` at the end. Honors `cancel` while waiting.
+    fn next_chunk(&mut self, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, ProviderError> {
+        match recv(&self.rx, cancel)? {
+            Msg::Bytes(b) => Ok(Some(b)),
+            Msg::Eof => Ok(None),
+            Msg::Failed(e) => Err(e),
+            Msg::Head | Msg::Status(..) | Msg::Line(_) => Err(ProviderError::Transport { kind: TransportKind::Other, message: "unexpected response state".into() }),
         }
     }
 }
@@ -479,6 +522,7 @@ mod tail_tests {
                 openai_chat::build_body(&r, false).to_string(),
                 openai_responses::build_body(&r).to_string(),
                 gemini::build_body(&r).to_string(),
+                bedrock_converse::build_body(&r, true).to_string(),
             ]
         };
         let (with, without) = (bodies(Some("TAIL-TEXT")), bodies(None));
@@ -602,6 +646,7 @@ mod cancel_tests {
             ("openai-chat", Box::new(openai_chat::OpenAiChat::new(None, format!("{url}/v1"), BTreeMap::new()))),
             ("openai-responses", Box::new(openai_responses::OpenAiResponses::new(None, format!("{url}/v1"), BTreeMap::new()))),
             ("gemini", Box::new(gemini::Gemini::new(None, url.to_string(), BTreeMap::new()))),
+            ("bedrock-converse", Box::new(bedrock_converse::BedrockConverse::new(None, url.to_string(), BTreeMap::new()))),
         ]
     }
 
@@ -612,6 +657,10 @@ mod cancel_tests {
         for head in [None, Some("data: {\"type\":\"ping\"}\n\n")] {
             let server = stall(head, Duration::from_secs(60));
             for (name, p) in adapters(&server.url) {
+                // The stalled body is text; Bedrock's binary framing would reject it as corrupt before the cancel.
+                if head.is_some() && name == "bedrock-converse" {
+                    continue;
+                }
                 let cancel = AtomicBool::new(false);
                 let started = Instant::now();
                 let r = std::thread::scope(|s| {

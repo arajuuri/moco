@@ -2,11 +2,15 @@
 """Regenerate crates/moco-core/src/catalog_snapshot.json from https://models.dev/api.json.
 
 Keeps a curated set of providers, only models with tool calling, and only the fields moco reads.
-Usage: scripts/update-catalog-snapshot.py [path-to-api.json]   (downloads if no path is given)
+Usage: scripts/update-catalog-snapshot.py [--only ID] [path-to-api.json]   (downloads if no path is given)
+--only ID refreshes just that provider and leaves the rest of the snapshot as it is.
 """
 import json, sys, urllib.request
 
-KEEP = ["anthropic", "openai", "google", "openrouter", "deepseek", "groq", "xai", "mistral", "togetherai", "cerebras", "fireworks-ai"]
+KEEP = ["anthropic", "openai", "google", "openrouter", "deepseek", "groq", "xai", "mistral", "togetherai", "cerebras", "fireworks-ai", "amazon-bedrock"]
+
+# models.dev lists the AWS access-key variables for Bedrock; moco sends a Bedrock API key (a bearer token) instead.
+ENV_OVERRIDE = {"amazon-bedrock": ["AWS_BEARER_TOKEN_BEDROCK"]}
 
 def load(path):
     if path:
@@ -55,7 +59,7 @@ def trim(data, keep):
                 if tiers:
                     entry["cost"]["tiers"] = tiers
             models[mid] = entry
-        prov = {"id": pid, "name": p.get("name", pid), "env": p.get("env", []), "models": models}
+        prov = {"id": pid, "name": p.get("name", pid), "env": ENV_OVERRIDE.get(pid, p.get("env", [])), "models": models}
         for k in ("npm", "api"):
             if p.get(k):
                 prov[k] = p[k]
@@ -63,8 +67,14 @@ def trim(data, keep):
     return out
 
 if __name__ == "__main__":
-    snap = trim(load(sys.argv[1] if len(sys.argv) > 1 else None), KEEP)
+    args = sys.argv[1:]
+    only = args[args.index("--only") + 1] if "--only" in args else None
+    if only:
+        del args[args.index("--only"):args.index("--only") + 2]
     dest = "crates/moco-core/src/catalog_snapshot.json"
+    snap = trim(load(args[0] if args else None), [only] if only else KEEP)
+    if only:
+        snap = {**json.load(open(dest)), **snap}
     with open(dest, "w") as f:
         json.dump(snap, f, separators=(",", ":"), sort_keys=True)
     print(dest, sum(len(p["models"]) for p in snap.values()), "models in", len(snap), "providers")

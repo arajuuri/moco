@@ -16,7 +16,7 @@ Most current coding agents need a runtime (Node, Bun, Electron) that these syste
 
 - Full-screen terminal UI (ratatui), a plain line chat (`--plain`), and one-shot mode (`moco -p "prompt"`)
 - Tools: read, write, edit, patch, glob, grep, shell, webfetch, websearch, todos, questions, subagents, background commands
-- Providers: Anthropic, OpenAI (Responses and Chat Completions), Google Gemini, OpenRouter and other OpenAI-compatible endpoints, with a [models.dev](https://models.dev) catalog and cost tracking
+- Providers: Anthropic, OpenAI (Responses and Chat Completions), Google Gemini, Amazon Bedrock, OpenRouter and other OpenAI-compatible endpoints, with a [models.dev](https://models.dev) catalog and cost tracking
 - Permissions: ask before acting (manual) or run with guardrails (auto), saved "always allow" rules, an optional macOS Seatbelt sandbox for shell commands
 - Sessions that survive crashes: resume, fork, undo/redo with a diff of the working tree, context compaction, prompt caching
 - Extensibility: `AGENTS.md`, skills, custom slash commands, `@` mentions, MCP servers (stdio; Streamable HTTP and OAuth are experimental), formatter hooks
@@ -54,7 +54,7 @@ moco runs shell commands and edits files on your machine. The default permission
 
 ## Status
 
-moco is young and moves quickly. The Anthropic, OpenAI and Gemini providers have been verified against the live APIs. Remote MCP (Streamable HTTP and OAuth) and the Brave, Tavily, Exa and SearXNG search providers have so far only been tested against fakes. AWS Bedrock, Google Vertex AI and GitHub Copilot are not supported yet. The open [issues](https://github.com/arajuuri/moco/issues) list what is missing. It is developed and tested on macOS 10.7 and 10.14; CI runs the test suite on Linux.
+moco is young and moves quickly. The Anthropic, OpenAI, Gemini and Amazon Bedrock (Converse, API keys only) providers have been verified against the live APIs. Remote MCP (Streamable HTTP and OAuth) and the Brave, Tavily, Exa and SearXNG search providers have so far only been tested against fakes. Google Vertex AI and GitHub Copilot are not supported yet. The open [issues](https://github.com/arajuuri/moco/issues) list what is missing. It is developed and tested on macOS 10.7 and 10.14; CI runs the test suite on Linux.
 
 ## Documentation
 

@@ -65,8 +65,11 @@ pub struct ProviderConfig {
     pub headers: BTreeMap<String, String>,
     pub models: BTreeMap<String, ModelConfig>,
     pub disabled: bool,
-    /// Set `false` to stop sending `cache_control` markers (Anthropic protocol only; default on).
+    /// Set `false` to stop sending `cache_control` markers (Anthropic protocol; default on). Bedrock sends `cachePoint`
+    /// blocks only when this is `true` (not every model supports them).
     pub prompt_cache: Option<bool>,
+    /// AWS region (Bedrock only; user config only, since it picks the host the key goes to).
+    pub region: Option<String>,
     /// Applied to every request to this provider (before the model's own).
     pub request: Option<RequestOverlay>,
 }
@@ -685,7 +688,7 @@ pub fn discover(app_dir: &Path, cwd: &Path) -> Vec<PathBuf> {
 /// `request` (and a model's `request` and `variants`) merge headers and body fields into every request, which can
 /// switch on server-side tools that send the conversation elsewhere (e.g. Anthropic's `mcp_servers`), so they are
 /// the user's to set too.
-const USER_ONLY_PROVIDER_KEYS: &[&str] = &["base_url", "env", "protocol", "headers", "request"];
+const USER_ONLY_PROVIDER_KEYS: &[&str] = &["base_url", "env", "protocol", "headers", "request", "region"];
 const USER_ONLY_MODEL_KEYS: &[&str] = &["request", "variants"];
 
 fn user_only(path: &Path, key: &str) -> String {

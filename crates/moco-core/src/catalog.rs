@@ -98,6 +98,9 @@ pub struct ProviderInfo {
     /// Anthropic prompt caching (`cache_control` markers); `None` means on.
     #[serde(skip)]
     pub prompt_cache: Option<bool>,
+    /// AWS region for Bedrock (config `region`); without it `AWS_REGION`, `AWS_DEFAULT_REGION`, then `us-east-1`.
+    #[serde(skip)]
+    pub region: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,15 +112,27 @@ pub enum Protocol {
     OpenAiResponses,
     /// Google Gemini API. Verified live with Gemini 3.x and 4 models (2026-11-13).
     Gemini,
+    /// Amazon Bedrock Converse (bearer API key). Verified live on Lion and Mojave (#4).
+    BedrockConverse,
 }
 
 impl Protocol {
     /// Written from documentation and tested against local servers only.
     pub fn experimental(self) -> bool {
-        // None at the moment: OpenAI Responses (archive#185) and Gemini (archive#181) are verified live. Kept for the next new adapter.
+        // OpenAI Responses (archive#185), Gemini (archive#181) and Bedrock Converse (#4) are verified live.
         let _ = self;
         false
     }
+}
+
+/// The provider id models.dev uses for Bedrock.
+pub const BEDROCK: &str = "amazon-bedrock";
+const BEDROCK_DEFAULT_REGION: &str = "us-east-1";
+
+/// A region name as AWS writes them (`us-east-1`, `eu-central-2`, `us-gov-west-1`); anything else could change the host
+/// the key is sent to.
+fn valid_region(r: &str) -> bool {
+    !r.is_empty() && r.len() <= 30 && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !r.starts_with('-') && !r.ends_with('-')
 }
 
 /// Base URLs for providers whose catalog entry has no `api` (the AI SDK packages know them).
@@ -140,6 +155,7 @@ impl ProviderInfo {
         match self.npm.as_deref()? {
             "@ai-sdk/anthropic" => Some(Protocol::Anthropic),
             "@ai-sdk/google" => Some(Protocol::Gemini),
+            "@ai-sdk/amazon-bedrock" => Some(Protocol::BedrockConverse),
             // OpenAI's own API only: GPT-6-era models refuse function tools with reasoning on /chat/completions and
             // codex models are not served there at all (archive#185). Other `@ai-sdk/openai` providers stay on Chat.
             "@ai-sdk/openai" if self.id == "openai" => Some(Protocol::OpenAiResponses),
@@ -149,8 +165,16 @@ impl ProviderInfo {
         }
     }
 
+    /// The Bedrock runtime endpoint of the configured region. Region names are checked, so a malformed one (from the
+    /// environment, say) falls back to the default instead of redirecting the key to another host.
+    fn bedrock_url(&self) -> String {
+        let env = |n: &str| std::env::var(n).ok();
+        let region = [self.region.clone(), env("AWS_REGION"), env("AWS_DEFAULT_REGION")].into_iter().flatten().find(|r| valid_region(r.trim())).map(|r| r.trim().to_string());
+        crate::provider::bedrock_converse::BedrockConverse::base_url_for_region(region.as_deref().unwrap_or(BEDROCK_DEFAULT_REGION))
+    }
+
     pub fn base_url(&self) -> Option<String> {
-        let b = self.api.clone().or_else(|| DEFAULT_BASE.iter().find(|(id, _)| *id == self.id).map(|(_, u)| u.to_string()));
+        let b = self.api.clone().or_else(|| DEFAULT_BASE.iter().find(|(id, _)| *id == self.id).map(|(_, u)| u.to_string())).or_else(|| (self.id == BEDROCK).then(|| self.bedrock_url()));
         b.map(|u| u.trim_end_matches('/').to_string())
     }
 }
@@ -212,13 +236,19 @@ impl Catalog {
         Ok(Catalog { providers })
     }
 
-    /// Cached catalog if present and valid (with the built-in providers pinned), else the embedded snapshot.
+    /// Cached catalog if present and valid (with the built-in providers pinned and any the cache lacks added), else the
+    /// embedded snapshot.
     /// Deprecated and non-text-output models are dropped at load time.
     pub fn load(app_dir: &Path) -> Catalog {
         let embedded = Catalog::embedded();
         let mut cat = match std::fs::read_to_string(cache_path(app_dir)).ok().and_then(|t| Catalog::parse(&t).ok()) {
             Some(mut cached) => {
                 cached.pin_builtins(&embedded);
+                // A provider this build knows but the cache does not (the cache is older than the build) would stay
+                // hidden until the next refresh, so it comes from the snapshot.
+                for (id, p) in &embedded.providers {
+                    cached.providers.entry(id.clone()).or_insert_with(|| p.clone());
+                }
                 cached
             }
             None => embedded,
@@ -449,6 +479,8 @@ impl Catalog {
     pub fn key_env_vars(&self) -> Vec<String> {
         let mut vars: Vec<String> = self.providers.values().flat_map(|p| crate::auth::env_names_for(&p.id, &p.env)).collect();
         vars.push("TYPESAFE_API_KEY".into());
+        // Whatever credentials AWS tools read, so none of them reaches a shell command or the log.
+        vars.extend(["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"].map(String::from));
         vars
     }
 
@@ -475,12 +507,16 @@ impl Catalog {
                 Some("openai-chat") => p.protocol_override = Some(Protocol::OpenAiChat),
                 Some("openai-responses") => p.protocol_override = Some(Protocol::OpenAiResponses),
                 Some("gemini") => p.protocol_override = Some(Protocol::Gemini),
+                Some("bedrock-converse") => p.protocol_override = Some(Protocol::BedrockConverse),
                 _ if is_new => p.protocol_override = Some(Protocol::OpenAiChat),
                 _ => {}
             }
             p.headers.extend(pc.headers.clone());
             if pc.prompt_cache.is_some() {
                 p.prompt_cache = pc.prompt_cache;
+            }
+            if pc.region.is_some() {
+                p.region = pc.region.clone();
             }
             if pc.request.is_some() {
                 p.request = pc.request.clone();
@@ -629,6 +665,34 @@ mod tests {
     }
 
     #[test]
+    fn bedrock_is_a_built_in_provider_with_a_bearer_key_and_a_region() {
+        let mut c = Catalog::embedded();
+        let b = &c.providers[BEDROCK];
+        assert_eq!(b.protocol(), Some(Protocol::BedrockConverse));
+        assert!(!b.protocol().unwrap().experimental());
+        assert_eq!(b.env, ["AWS_BEARER_TOKEN_BEDROCK"], "a Bedrock API key, not the access-key variables models.dev lists");
+        assert!(c.model(BEDROCK, "amazon.nova-pro-v1:0").is_some());
+        // Region: config first, then the environment's, else us-east-1; malformed names never reach the host.
+        let url = |region: Option<&str>| ProviderInfo { id: BEDROCK.into(), region: region.map(String::from), ..Default::default() }.base_url().unwrap();
+        assert_eq!(url(Some("eu-west-1")), "https://bedrock-runtime.eu-west-1.amazonaws.com");
+        assert!(["us-east-1", "us-gov-west-1"].iter().all(|r| valid_region(r)));
+        for bad in ["", "evil.com/x", "us-east-1.evil.com", "-x", "US-EAST-1", "a b"] {
+            assert!(!valid_region(bad), "{bad}");
+        }
+        assert!(url(Some("evil.com#")).starts_with("https://bedrock-runtime.") && url(Some("evil.com#")).ends_with(".amazonaws.com"));
+        // The user's config can set the region, the endpoint and (for another provider id) the protocol.
+        c.apply_config(&BTreeMap::from([(BEDROCK.to_string(), crate::config::ProviderConfig { region: Some("eu-central-1".into()), ..Default::default() })]));
+        assert_eq!(c.providers[BEDROCK].base_url().as_deref(), Some("https://bedrock-runtime.eu-central-1.amazonaws.com"));
+        c.apply_config(&BTreeMap::from([("gateway".to_string(), crate::config::ProviderConfig { base_url: Some("http://localhost:9/".into()), protocol: Some("bedrock-converse".into()), ..Default::default() })]));
+        assert_eq!(c.providers["gateway"].protocol(), Some(Protocol::BedrockConverse));
+        // AWS credentials are kept out of shell commands and logs whatever the provider list says.
+        let vars = Catalog::embedded().key_env_vars();
+        for v in ["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"] {
+            assert!(vars.contains(&v.to_string()), "{v}");
+        }
+    }
+
+    #[test]
     fn protocol_selection_defaults_and_opt_ins() {
         let mut c = Catalog::embedded();
         assert_eq!(c.providers["openai"].protocol(), Some(Protocol::OpenAiResponses), "OpenAI's own API uses Responses by default (archive#185)");
@@ -735,7 +799,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("cache")).unwrap();
         assert!(Catalog::load(&dir).providers.contains_key("anthropic"));
         std::fs::write(cache_path(&dir), r#"{"only":{"npm":"@ai-sdk/openai-compatible","api":"http://x","models":{"m":{"limit":{"context":1}}}}}"#).unwrap();
-        assert_eq!(Catalog::load(&dir).providers.keys().collect::<Vec<_>>(), ["only"]);
+        let loaded = Catalog::load(&dir);
+        assert_eq!(loaded.providers["only"].models.len(), 1, "the cache's own providers are kept");
+        assert_eq!(loaded.providers["anthropic"].models, Catalog::embedded().providers["anthropic"].models, "built-in providers the cache lacks come from the snapshot, e.g. one added after the cache was written");
+        assert!(loaded.providers.contains_key("amazon-bedrock"));
         std::fs::write(cache_path(&dir), "garbage").unwrap();
         assert!(Catalog::load(&dir).providers.contains_key("anthropic"));
         let _ = std::fs::remove_dir_all(dir);
