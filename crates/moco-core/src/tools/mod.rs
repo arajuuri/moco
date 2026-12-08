@@ -5,6 +5,7 @@ pub mod glob;
 pub mod grep;
 pub mod html;
 pub mod jobs;
+pub mod moco_docs;
 pub mod patch;
 pub mod question;
 #[cfg(test)]
@@ -222,6 +223,10 @@ pub trait Host: Sync {
     /// Output of a job so far (its last `lines` lines) with its status.
     fn job_output(&self, id: &str, lines: usize) -> Result<String, ToolError>;
     fn kill_job(&self, id: &str) -> Result<String, ToolError>;
+    /// Live runtime facts for `moco_docs` (version, mode, paths, connected providers, MCP servers, skills).
+    fn runtime_info(&self) -> String {
+        format!("moco {}\n", crate::version::details().join(" | "))
+    }
 }
 
 pub struct ToolCtx<'a> {
@@ -569,6 +574,7 @@ pub fn all(subagents: Vec<(String, String)>, skills: Vec<crate::skills::Skill>, 
         Box::new(todowrite::TodoWrite),
         Box::new(question::AskQuestion),
         Box::new(subagent::Subagent { agents: subagents }),
+        Box::new(moco_docs::MocoDocs),
     ];
     if let Some(settings) = search {
         tools.insert(9, Box::new(websearch::WebSearch { settings }));
