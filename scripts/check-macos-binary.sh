@@ -26,8 +26,8 @@ newer=$(nm -u "$bin" | grep -E 'getentropy|clock_gettime|CCRandomGenerateBytes|d
 # per function, leaving out code that checks the CPU before it runs (ALLOWED). Needs symbols (no `strip`).
 sse4='^(pblendvb|blendvp[sd]|blendp[sd]|pblendw|ptest|pmulld|pmuldq|pcmpeqq|pcmpgtq|packusdw|pmin(sb|sd|ud|uw)|pmax(sb|sd|ud|uw)|pmov[sz]x[bwd][wdq]|pextr[bdq]|pinsr[bdq]|extractps|insertps|round[sp][sd]|dpp[sd]|mpsadbw|phminposuw|movntdqa|pcmp[ei]str[im]|crc32[bwlq]?|popcnt[wlq]?)$'
 # Dispatched at run time: sha2 (SHA-NI), crc32fast (PCLMULQDQ), ring's AES-NI and SSE4.1 assembly
-# (process_extra_in_trailer is a label inside the latter).
-ALLOWED='^(__ZN4sha26sha2563x86|__ZN9crc32fast11specialized9pclmulqdq|_ring_core_[0-9_]+__(aes_hw_|chacha20_poly1305_(open|seal)_sse41)|process_extra_in_trailer:)'
+# (process_extra_in_trailer is a label inside the latter). Match both legacy (__ZN) and v0 (__RNv) symbol mangling.
+ALLOWED='^(__ZN4sha26sha2563x86|__ZN9crc32fast11specialized9pclmulqdq|__RNv[^ ]*_4sha26sha2563x86|__RNv[^ ]*_9crc32fast11specialized9pclmulqdq|_ring_core_[0-9_]+__(aes_hw_|chacha20_poly1305_(open|seal)_sse41)|process_extra_in_trailer:)'
 found=$(otool -tvV "$bin" | awk -F'\t' -v re="$sse4" -v allowed="$ALLOWED" '
   NF == 1 && /:$/ { fn = $1; next }
   NF >= 2 && $2 ~ re && fn !~ allowed { n[fn]++ }
