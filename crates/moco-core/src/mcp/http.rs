@@ -1,5 +1,5 @@
-//! MCP "Streamable HTTP" transport. EXPERIMENTAL: tested against a local fake server; not verified against real
-//! services.
+//! MCP "Streamable HTTP" transport (verified live against GitHub and Notion on 2026-12-08, #7; `Last-Event-ID`
+//! resume is not implemented).
 //!
 //! Every JSON-RPC message is POSTed to the one MCP endpoint. For a request the server answers with a JSON body or with an
 //! SSE stream that ends with the response (and may carry notifications and server requests first). The server may hand
