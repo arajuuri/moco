@@ -1,6 +1,5 @@
 # Workflow actions are pinned to commit SHAs (archive#126); this proposes updates to those pins.
-# Cargo is left out on purpose: dependencies must build with Rust 1.78 ("Regenerating the lockfile" in
-# docs/macos-10.7.md), which Dependabot does not check.
+# Cargo is left out on purpose: new dependencies must still be checked against macOS 10.7 (docs/macos-10.7.md).
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -11,5 +10,5 @@ updates:
       actions:
         patterns: ["*"]
     ignore:
-      # Its refs are per-toolchain branches (`1.78.0`), not releases; the pin moves with rust-toolchain.toml.
+      # Its refs are per-toolchain branches (`1.99.1`), not releases; the pin moves with rust-toolchain.toml.
       - dependency-name: dtolnay/rust-toolchain

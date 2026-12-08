@@ -7,6 +7,6 @@ resolver = "2"
 # CONTRIBUTING.md). Every build shows `git describe` on top of it (crates/moco-core/build.rs).
 version = "0.2.3"
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.99"
 publish = false
 license = "MIT"

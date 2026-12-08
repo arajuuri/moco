@@ -490,7 +490,7 @@ fn private_temp_dir(dir: &Path, home: Option<&Path>, me: u32) -> Option<PathBuf>
     }
     let real = std::fs::canonicalize(dir).ok()?;
     // It becomes a permission pattern: no wildcard characters (and no `\`, which patterns read as `/`).
-    let plain = real.to_str().is_some_and(|s| !s.contains(|c| matches!(c, '*' | '?' | '\\')));
+    let plain = real.to_str().is_some_and(|s| !s.contains(['*', '?', '\\']));
     if !plain || real.parent().is_none() || home.map(real_path).is_some_and(|h| h.starts_with(&real)) {
         return None;
     }

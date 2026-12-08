@@ -56,7 +56,7 @@ jobs:
         with:
           fetch-depth: 0 # git describe needs the history and the tags
           persist-credentials: false # nothing in this job pushes; build scripts must not find a token in .git/config
-      - uses: dtolnay/rust-toolchain@d2e383c7f7a2470b3f766fe5611d0bc4ffe2fd71 # 1.78.0 branch; keep in sync with rust-toolchain.toml
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1 branch; keep in sync with rust-toolchain.toml
         with:
           components: rust-src # -Zbuild-std compiles std from it
 

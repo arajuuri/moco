@@ -1,6 +1,5 @@
 //! Full-screen terminal UI (ratatui + crossterm). One UI thread owns the terminal and an event
 //! channel; the engine runs on a worker thread and talks to the UI through `TuiUi`.
-use moco_core::compat::*;
 mod app;
 mod builtin;
 mod complete;
@@ -248,7 +247,7 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
             while !stop_input.load(Ordering::Relaxed) {
                 // Never hand a dead terminal to crossterm. Ending the UI here also covers a hangup that brings no
                 // SIGHUP (the terminal is not our controlling one).
-                if tty.as_ref().map_or(false, |(fd, _)| term::tty_gone(*fd)) {
+                if tty.as_ref().is_some_and(|(fd, _)| term::tty_gone(*fd)) {
                     SIGNALLED.store(true, Ordering::Relaxed);
                     let _ = key_tx.send(AppEvent::Tick);
                     break;

@@ -9,7 +9,6 @@
 //! a folder of repositories with their build trees, #23) fails in the time a stat walk takes, without writing blobs.
 //! A capture can be cancelled between files (`capture_cancellable`). Restoring writes back changed
 //! files and deletes files that did not exist; ignored files are never touched. Self-contained: no `git` needed.
-use crate::compat::*;
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -105,7 +104,7 @@ impl Stamp {
 /// filesystem gives a whole second once in 10^9 files, which only costs that file a re-read).
 fn racy(st: &Stamp, start_ns: u64) -> bool {
     let t = st.mtime_ns.max(st.ctime_ns);
-    let window = if t % NS == 0 { COARSE_WINDOW_NS } else { FINE_WINDOW_NS };
+    let window = if t.is_multiple_of(NS) { COARSE_WINDOW_NS } else { FINE_WINDOW_NS };
     st.mtime_ns == 0 || st.ctime_ns == 0 || start_ns < t.saturating_add(window)
 }
 

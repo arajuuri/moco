@@ -61,7 +61,7 @@ mod tests {
     #[test]
     fn this_build_has_a_version_that_starts_with_its_release_line() {
         // Whatever the checkout: `x.y.z` first, then nothing, `-...` or `*`.
-        let rest = super::VERSION.split_once(|c: char| c == '-' || c == '*').map_or("", |(_, r)| r);
+        let rest = super::VERSION.split_once(['-', '*']).map_or("", |(_, r)| r);
         let head = super::VERSION.strip_suffix(rest).unwrap_or(super::VERSION).trim_end_matches(['-', '*']);
         assert_eq!(head.split('.').count(), 3, "{}", super::VERSION);
         assert!(head.split('.').all(|n| n.parse::<u32>().is_ok()), "{}", super::VERSION);

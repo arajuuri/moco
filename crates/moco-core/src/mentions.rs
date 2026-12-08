@@ -426,9 +426,9 @@ mod tests {
 
         // What the user typed after the command name is theirs: `@$ARGUMENTS` with `../outside.txt` attaches it.
         let (m, _) = expand_from("Review @../outside.txt and @.env", &ctx, &Origin::Command { args: "../outside.txt".into() });
-        assert_eq!(attached(&m), [outside.clone()], "typed by the user, unlike the template's @.env");
+        assert_eq!(attached(&m), std::slice::from_ref(&outside), "typed by the user, unlike the template's @.env");
         let (m, _) = expand_from("Compare @../outside.txt", &ctx, &Origin::Command { args: "see @../outside.txt".into() });
-        assert_eq!(attached(&m), [outside.clone()]);
+        assert_eq!(attached(&m), std::slice::from_ref(&outside));
 
         // Manual mode allows reads but asks for `.env`, and the project check does not depend on the mode.
         let manual = crate::permission::mode_rules(crate::permission::PermissionMode::Manual);
