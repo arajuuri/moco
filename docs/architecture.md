@@ -325,7 +325,7 @@ session and the front end is told through the engine's notifier.
   prompt.
 - **MCP** (`mcp/`): `client.rs` (stdio) and `http.rs` (Streamable HTTP, with `oauth.rs`) implement one `McpConn` trait.
   `manager.rs` runs the servers and exposes tools as `<server>_<tool>`, prompts as slash commands and resources through an
-  `mcp-resource` tool and `@` mentions. The HTTP and OAuth paths have been checked only against fake servers.
+  `mcp-resource` tool and `@` mentions. The HTTP and OAuth paths are verified live against GitHub (`client_id`) and Notion (DCR + refresh) on 2026-12-08; client-credentials, server-side token revocation and `Last-Event-ID` resume are unimplemented.
 
 ## 10. Front ends
 
