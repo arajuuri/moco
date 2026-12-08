@@ -62,7 +62,7 @@ tooling, so the code is synchronous Rust on OS threads. HTTP is `ureq`, the data
 | | `provider/{registry,effort,retry}.rs`, `catalog.rs`, `auth.rs` | Which providers are connected, reasoning effort, backoff, model catalog, API keys |
 | | `provider/{fake,testserver}.rs` | Test doubles |
 | Tools | `tools/mod.rs` | `Tool`, `ToolCtx`, `Host`, `Permitter`, path helpers, the tool list |
-| | `tools/*.rs` | `read write edit patch glob grep shell jobs webfetch websearch todowrite question subagent skill` |
+| | `tools/*.rs` | `read write edit patch glob grep shell jobs webfetch websearch todowrite question subagent skill moco_docs` |
 | | `tools/shellparse.rs`, `tools/fsio.rs` | Command line to permission resources; atomic writes and per-file locks |
 | | `nofollow.rs` | Opening, creating, renaming and removing files by a checked path without following symlinks |
 | Safety | `permission.rs`, `wildcard.rs` | Rule model, modes, presets, evaluation |

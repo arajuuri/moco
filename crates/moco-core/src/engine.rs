@@ -915,6 +915,50 @@ impl Host for EngineHost<'_> {
     fn kill_job(&self, id: &str) -> Result<String, ToolError> {
         self.engine.kill_job(id).map_err(ToolError::fail)
     }
+
+    fn runtime_info(&self) -> String {
+        let mut providers: Vec<&str> = self.engine.providers.keys().map(String::as_str).collect();
+        providers.sort_unstable();
+        let default_mode = match self.engine.cfg.permission_mode {
+            PermissionMode::Auto => "auto",
+            PermissionMode::Manual => "manual",
+        };
+        let mode = self.session.permission_mode.as_deref().unwrap_or(default_mode);
+        let model = self.session.model.as_deref().unwrap_or(&self.engine.cfg.model);
+        let mut out = format!(
+            "# Runtime setup\n- Version: {}\n- Session: {} (agent `{}`, mode `{}`, model `{}`)\n- Default model: `{}`\n- App data dir: `{}`\n- Snapshots: {}\n- Shell sandbox: {}\n- Shell classifier: {}\n- Connected providers: {}\n",
+            crate::version::details().join(" | "),
+            self.session.id,
+            self.session.agent,
+            mode,
+            model,
+            self.engine.cfg.model,
+            self.engine.cfg.app_dir.display(),
+            if self.engine.cfg.snapshots { "enabled" } else { "disabled" },
+            if crate::sandbox::active() { "active" } else { "off" },
+            if self.engine.cfg.classifier.is_some() { "configured" } else { "off" },
+            if providers.is_empty() { "none".to_string() } else { providers.join(", ") },
+        );
+        if let Some(mcp) = &self.engine.cfg.mcp {
+            let status = mcp.status();
+            if status.is_empty() {
+                out.push_str("- MCP servers: none\n");
+            } else {
+                out.push_str("- MCP servers:\n");
+                for s in status {
+                    out.push_str(&format!("  - `{}`: {}\n", s.name, crate::mcp::manager::describe(&s)));
+                }
+            }
+        } else {
+            out.push_str("- MCP servers: none\n");
+        }
+        let skills: Vec<&str> = self.engine.cfg.skills.iter().map(|s| s.id.as_str()).collect();
+        out.push_str(&format!(
+            "- Loaded skills: {}\n",
+            if skills.is_empty() { "none".to_string() } else { skills.join(", ") }
+        ));
+        out
+    }
 }
 
 /// Output tokens a model that thinks whatever the request says may spend before a short answer (`short_answer_shape`).
@@ -1108,7 +1152,7 @@ mod tests {
         let req = &f.fake.requests.lock().unwrap()[0];
         assert!(req.system.contains("moco") && req.system.contains("Working directory"));
         assert!(req.system.contains(&format!("- Platform: {}\n", crate::sysinfo::describe())), "the request names this machine");
-        assert_eq!(req.tools.len(), 12);
+        assert_eq!(req.tools.len(), 13);
     }
 
     #[test]
@@ -2000,7 +2044,7 @@ mod tests {
         assert!(reqs[0].tools.is_empty() && all_text(&reqs[0]).contains("OLD-USER") && all_text(&reqs[0]).contains("You MUST summarize"));
         assert!(!all_text(&reqs[0]).contains("next question"), "the tail is not summarized");
         // 2: the real step: checkpoint + tail only, same system prompt as always, tools back.
-        assert_eq!(reqs[1].tools.len(), 12);
+        assert_eq!(reqs[1].tools.len(), 13);
         let t = all_text(&reqs[1]);
         assert!(t.contains(compaction::SUMMARY_PREFIX) && t.contains("SUMMARY-BODY") && t.contains("next question"), "{t}");
         assert!(!t.contains("OLD-USER") && !t.contains("OLD-ASSISTANT"));

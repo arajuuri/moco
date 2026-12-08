@@ -272,6 +272,9 @@ pub fn system_prompt(agent: &Agent, tools: &[&dyn Tool], env: &EnvInfo) -> Strin
     if has("todowrite") {
         guidance.push("- Use the todowrite tool to plan and track work that takes several steps: create the list at the start, keep at most one item `in_progress` while you work on it, and mark items `completed` as soon as they are done instead of in a batch at the end. Skip it for a single simple step.".to_string());
     }
+    if has("moco_docs") {
+        guidance.push("- For questions about moco itself (commands, flags, configuration, permissions, providers, MCP, skills, macOS 10.7 support, or the user's current setup), call `moco_docs` instead of answering from memory or confusing moco with opencode. If the docs do not cover something, say so and point to the docs or issue tracker.".to_string());
+    }
     let mut s = String::from(
         "You are an AI agent running in moco, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n\
 # Harness\n\
@@ -426,10 +429,10 @@ mod tests {
     fn plan_hides_write_tools_but_build_does_not() {
         let tools = crate::tools::all(vec![], vec![], None);
         let names = |a: &Agent| tools.iter().filter(|t| advertised(a, t.as_ref())).map(|t| t.name()).collect::<Vec<_>>();
-        let all = ["read", "write", "edit", "patch", "glob", "grep", "shell", "jobs", "webfetch", "todowrite", "question", "subagent"];
+        let all = ["read", "write", "edit", "patch", "glob", "grep", "shell", "jobs", "webfetch", "todowrite", "question", "subagent", "moco_docs"];
         assert_eq!(names(&find(&builtin(), "build").unwrap()), all);
-        assert_eq!(names(&find(&builtin(), "plan").unwrap()), ["read", "glob", "grep", "shell", "jobs", "webfetch", "todowrite", "question", "subagent"]);
-        assert_eq!(names(&find(&builtin(), "general").unwrap()), ["read", "write", "edit", "patch", "glob", "grep", "shell", "jobs", "webfetch", "todowrite"], "no question, no subagent");
+        assert_eq!(names(&find(&builtin(), "plan").unwrap()), ["read", "glob", "grep", "shell", "jobs", "webfetch", "todowrite", "question", "subagent", "moco_docs"]);
+        assert_eq!(names(&find(&builtin(), "general").unwrap()), ["read", "write", "edit", "patch", "glob", "grep", "shell", "jobs", "webfetch", "todowrite", "moco_docs"], "no question, no subagent");
         assert_eq!(names(&find(&builtin(), "explore").unwrap()), ["read", "glob", "grep", "webfetch"], "read-only, no shell");
     }
 
@@ -456,6 +459,9 @@ mod tests {
         }
         let without: Vec<&dyn Tool> = tools.iter().filter(|t| t.name() != "todowrite").map(|t| t.as_ref()).collect();
         assert!(!system_prompt(&find(&builtin(), "build").unwrap(), &without, &env).contains("todowrite"));
+        let without_docs: Vec<&dyn Tool> = tools.iter().filter(|t| t.name() != "moco_docs").map(|t| t.as_ref()).collect();
+        assert!(!system_prompt(&find(&builtin(), "build").unwrap(), &without_docs, &env).contains("moco_docs"));
+        assert!(system_prompt(&find(&builtin(), "build").unwrap(), &tools.iter().map(|t| t.as_ref()).collect::<Vec<_>>(), &env).contains("moco_docs"));
     }
 
     #[test]
