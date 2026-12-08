@@ -1,7 +1,7 @@
 //! OAuth 2.1 for remote MCP servers (the MCP authorization spec): discovery of the protected resource and its
 //! authorization server (RFC 9728, RFC 8414), dynamic client registration (RFC 7591), authorization code flow with PKCE
-//! (S256) and the `resource` parameter (RFC 8707), and token refresh. EXPERIMENTAL: tested against a local server that
-//! plays the authorization server; not verified against real services.
+//! (S256) and the `resource` parameter (RFC 8707), and token refresh (verified live against GitHub `client_id` and
+//! Notion DCR + refresh on 2026-12-08, #7; client-credentials and server-side revocation are not implemented).
 //!
 //! Tokens and registered clients live in `<app dir>/mcp-auth.json` (mode 0600), keyed by the server's URL.
 use crate::config::OAuthConfig;

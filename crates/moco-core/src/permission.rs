@@ -114,6 +114,7 @@ pub fn mode_rules(mode: PermissionMode) -> Vec<Rule> {
                 Rule::new("question", "*", Effect::Allow),
                 Rule::new("todowrite", "*", Effect::Allow),
                 Rule::new("skill", "*", Effect::Allow),
+                Rule::new("moco_docs", "*", Effect::Allow),
             ]);
             rules.extend(default_rules().into_iter().filter(|r| r.action == "read" && r.resource.starts_with("*.env")));
             rules.push(Rule::new("websearch", "*", Effect::Ask));
