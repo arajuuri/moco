@@ -855,7 +855,7 @@ fn awk_program_runs_or_writes(p: &str) -> bool {
         match c {
             '"' => skip_until(&mut i, '"'),
             // A regex literal (where a division could not stand); a `|` or `>` in it is not an operator.
-            '/' if prev.map_or(true, |p| "(,~!{};&|=".contains(p)) => skip_until(&mut i, '/'),
+            '/' if prev.is_none_or(|p| "(,~!{};&|=".contains(p)) => skip_until(&mut i, '/'),
             '#' => {
                 while cs.get(i).is_some_and(|&c| c != '\n') {
                     i += 1;

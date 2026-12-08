@@ -18,7 +18,7 @@ otool -l "$bin" | grep -q 'cmd LC_UNIXTHREAD$' || { echo "no LC_UNIXTHREAD entry
 echo "entry=LC_UNIXTHREAD"
 libs=$(otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -vE '^/usr/lib/(libSystem\.B|libiconv\.2)\.dylib$' || true)
 [ -z "$libs" ] || { echo "links more than libSystem and libiconv:"; echo "$libs"; exit 1; }
-newer=$(nm -u "$bin" | grep -E 'getentropy|clock_gettime|os_unfair_lock|ulock' || true)
+newer=$(nm -u "$bin" | grep -E 'getentropy|clock_gettime|CCRandomGenerateBytes|dirfd|fstatat|os_unfair_lock|ulock' || true)
 [ -z "$newer" ] || { echo "uses symbols newer than 10.7:"; echo "$newer"; exit 1; }
 # The oldest Macs that run Lion (Core 2 Duo "Merom", 2006-2007) stop at SSSE3. rustc's default for this target is
 # Penryn, which adds SSE4.1, and such a binary dies there with "Illegal instruction: 4"; builds need

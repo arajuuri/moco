@@ -4,48 +4,40 @@ moco supports **macOS 10.7 (Lion) through 10.14 (Mojave), Intel x86_64**, with o
 target. This was built on the `macos-10.7` branch and merged into `main` (archive#82). This file records what supporting 10.7
 changed and why, how to build, and what still needs checking on a real Lion machine.
 
-## Why Rust 1.78
+## Why Rust 1.99 with a shim
 
-Rust 1.74 raised the minimum macOS for `std` and the compiler to 10.12. The compiler itself only has to run on the
-build machine, but programs it builds inherit the minimum through what `std` imports. archive#82 therefore pinned 1.73.0, the
-last toolchain whose `std` imports nothing newer than 10.7.
+Rust 1.74 raised the minimum macOS for `std` and the compiler to 10.12. Between 1.82 and 1.86, `rustc` also started
+overriding `MACOSX_DEPLOYMENT_TARGET=10.7` with a 10.12 minimum. Initially moco pinned 1.73.0 (archive#82) and then
+1.78.0 with a two-function shim (archive#100), which held back dependencies (`ratatui`, `rusqlite`, `ignore`) and
+required `compat.rs` back-ports.
 
-Since archive#100 moco pins **1.78.0**, the newest version that every build machine can run: rustup on Linux and Mojave,
-and MacPorts' `rust` port on Lion. Measured with a test program (#1), official 1.78 still writes a 10.7 minimum into
-the binary but its `std` imports two functions Lion lacks, `getentropy` and `clock_gettime`.
-`crates/moco/src/libc_shim.rs` defines both in the binary, so the linker binds `std`'s calls there and nothing is
-imported. On 10.12+ the shim forwards to the system's functions; on Lion it falls back to `/dev/urandom` and
-`gettimeofday`/`mach_absolute_time`. Newer Rust needs more (`dirfd`, `CCRandomGenerateBytes`, and a forced 10.12
-minimum from about 1.86); #1 has the measurements.
+Since #1, moco uses **1.99.1** (current stable from rustup) on Linux and Mojave while still targeting macOS 10.7:
+
+- `crates/moco/build.rs` passes `-mmacosx-version-min=10.7` to the linker for the `moco` binary on macOS, overriding
+  `rustc`'s 10.12 minimum.
+- `crates/moco/src/libc_shim.rs` defines the five 10.8+–10.12+ functions that Rust 1.99's `std`, `getrandom`, and
+  dependencies import and Lion lacks: `getentropy` (10.12+), `clock_gettime` (10.12+), `CCRandomGenerateBytes` (10.10+),
+  `fstatat$INODE64` (10.10+), and `dirfd` (10.8+). Defining them in the binary makes the linker bind calls there instead
+  of importing them from `libSystem`. On 10.8+/10.12+ each forwards to the system's function; on Lion it falls back to
+  `/dev/urandom`, `gettimeofday`/`mach_absolute_time`, `fcntl(F_GETPATH)` + `stat`/`lstat`, and `DIR.__dd_fd`.
 
 ## What changed
 
 | Area | Change | Reason |
 |---|---|---|
-| Toolchain | `rust-toolchain.toml` and CI pin 1.78.0; `rust-version = "1.78"` in the workspace | Newest Rust every build machine runs (archive#100); 1.73 before that |
-| libc shim | `crates/moco/src/libc_shim.rs`: `getentropy`, `clock_gettime` | 1.78's `std` imports them; both need 10.12+ |
-| `Cargo.lock` | Format version 3 | Cargo before 1.78 cannot read version 4; kept while dependencies are held back |
-| ratatui / crossterm | 0.29 / 0.28 | ratatui 0.30 needs Rust 1.88. Its `lru` stays at 0.12.5, which has two soundness advisories (RUSTSEC-2026-0002, -0253) fixed only in 0.16.3 / 0.18.2; ratatui 0.29 requires `^0.12` and calls neither affected method (archive#126) |
-| rusqlite | 0.41 down to 0.32.1 (libsqlite3-sys 0.30.1) | Newest that builds on 1.78: rusqlite 0.33+ uses `#[expect]` (1.81) and libsqlite3-sys 0.31+ fails too; none of 0.30–0.39 declares its MSRV, so `~0.32.1` is capped in `Cargo.toml` (archive#103). The bundled SQLite is 3.46.0 (RUSTSEC-2026-0459, fixed in 3.54; risk accepted in archive#126) |
-| ignore / globset | Capped at 0.4.23 / 0.4.15 | Newer releases are edition 2024 and declare no MSRV |
-| getrandom 0.2 (via ring; also used directly for the MCP OAuth `state` and PKCE verifier) | Uses the `getentropy` shim in the binary | 0.2.11+ calls `getentropy()` directly. The shim forwards to the system function on 10.12+ and falls back to `/dev/urandom` on Lion |
-| std back-ports | `crates/moco-core/src/compat.rs`: `Option::is_none_or`, unsigned `is_multiple_of` | Methods added after 1.78 (the 1.73 back-ports of `inspect`, `inspect_err` and `File::set_modified` went with archive#100) |
-| Ratatui back-ports | Removed `crates/moco/src/tui/compat.rs`; ratatui 0.29 provides the previously back-ported methods | |
-| Small edits | `AtomicU64::try_update` to `fetch_update`, `iter::repeat_n` to `repeat().take()`, `Set<'static>` to `Set` | No back-port possible or needed |
-| Lints | `unstable_name_collisions`, four clippy 1.73 lints and three clippy 1.78 lints that newer clippy does not raise on this code are allowed at crate level | Keeps code written for newer clippy unchanged |
+| Toolchain | `rust-toolchain.toml` and CI pin 1.99.1; `rust-version = "1.99"` in the workspace | Current stable Rust (#1); 1.78 before that |
+| Linker flag | `crates/moco/build.rs` passes `-mmacosx-version-min=10.7` for `moco` on macOS | Overrides `rustc` 1.86+'s forced 10.12 minimum |
+| libc shim | `crates/moco/src/libc_shim.rs`: `getentropy`, `clock_gettime`, `CCRandomGenerateBytes`, `fstatat$INODE64`, `dirfd` | Lion lacks these 10.8+–10.12+ functions |
+| Dependencies | Uncapped `ratatui` (0.30), `crossterm` (0.29), `rusqlite` (0.39), `ignore`/`globset`, `lru` (0.18) | No longer held back to 1.78 MSRV |
 | `scripts/install.sh` | Deployment target 10.7; minos check accepts 10.7 or older; on macOS with rustup, `target-cpu=core2` with std rebuilt | The oldest Core 2 Duos have no SSE4.1 ("CPU" under Building) |
-
-The remaining compatibility imports are for Rust standard-library back-ports: `use crate::compat::*;` (front end:
-`use moco_core::compat::*;`). Ratatui call sites use the native 0.29 APIs.
 
 ## Building
 
-The supported build is Rust 1.78 through rustup on a newer Intel Mac (Mojave with the Xcode 11 Command Line Tools
-works), with the binary copied to Lion. A clean release build on the Mojave test VM takes 19m22s with 1 vCPU and
-9m24s with 2 (2026-11-08):
+The supported build is Rust 1.99.1 through rustup on a newer Intel Mac (Mojave with the Xcode 11 Command Line Tools
+works), with the binary copied to Lion:
 
 ```
-rustup toolchain install 1.78.0 --component rust-src   # rust-toolchain.toml selects it inside the repo
+rustup toolchain install 1.99.1 --component rust-src   # rust-toolchain.toml selects it inside the repo
 export MACOSX_DEPLOYMENT_TARGET=10.7 CARGO_TARGET_DIR=$HOME/moco-target-107
 export RUSTFLAGS="-C target-cpu=core2" RUSTC_BOOTSTRAP=1      # see "CPU" below
 cargo build --release --locked -Zbuild-std=std,panic_abort --target x86_64-apple-darwin
@@ -66,8 +58,8 @@ MacPorts' Rust (below) already targets `core2`, std included. `scripts/check-mac
 SSE4.2 or POPCNT instructions outside code that checks the CPU first.
 
 Before copying the binary, also check that it links nothing newer than Lion has. `otool -L` should list only
-`libSystem` and `libiconv`. `nm -u <binary> | grep -E 'getentropy|clock_gettime|os_unfair_lock|ulock'` should print
-nothing (all of those need 10.12+). `scripts/check-macos-binary.sh <binary>` runs all of these checks.
+`libSystem` and `libiconv`. `nm -u <binary> | grep -E 'getentropy|clock_gettime|CCRandomGenerateBytes|dirfd|fstatat|os_unfair_lock|ulock'` should print
+nothing (all of those need 10.8+). `scripts/check-macos-binary.sh <binary>` runs all of these checks.
 
 The entry point must be `LC_UNIXTHREAD` (`otool -l <binary> | grep -E 'cmd LC_(MAIN|UNIXTHREAD)'`). `LC_MAIN` exists
 only from 10.8: Lion's kernel finds no entry point and the binary dies at launch with "Illegal instruction: 4" or
@@ -76,51 +68,11 @@ linker in Xcode 15 and later always writes `LC_MAIN`; its classic linker still w
 a newer Xcode need `RUSTFLAGS="-C link-arg=-ld_classic"`. The release workflow does this on GitHub's
 `macos-15-intel` runner (Xcode 16.4, SDK 15.5); a v0.1.0 build made that way ran on Lion 10.7.5 (2026-11-10).
 
-### Building on Lion with MacPorts
+### Building on Lion
 
-rustup can't run on Lion (`rustup-init` needs 10.12+, and Lion's system curl can't negotiate TLS 1.2), but MacPorts
-builds a toolchain from source that can. On the Lion test machine (2026-11-08) these ports are installed: `rust`
-1.78.0, `cargo` 0.79.0, `clang-16`, `legacy-support`, `cctools` and `ld64`. Unchanged moco source builds with them:
-
-```
-export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
-export MACOSX_DEPLOYMENT_TARGET=10.7 CARGO_TARGET_DIR=$HOME/moco-target-lion
-export CC=clang-mp-16 CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=clang-mp-16
-# MacPorts' Rust std calls functions newer than 10.7 (getentropy, ...); MacPorts' static library supplies them.
-export RUSTFLAGS="-C link-arg=-Wl,/opt/local/lib/libMacportsLegacySupport.a"
-cargo build --release --locked     # pass MOCO_GIT_DESCRIBE too in a copy without .git
-```
-
-A clean release build takes about 15 minutes on the 1-vCPU Lion VM (15m17s before archive#100, 15m41s with it). The result
-passes the same checks as the Mojave build: `LC_VERSION_MIN_MACOSX` 10.7, `otool -L` lists only `libSystem` and
-`libiconv`, and the `nm -u` check prints nothing.
-
-`libMacportsLegacySupport.a` is still needed with moco's own shim: proc macros and build scripts are linked against
-std too and run on Lion during the build, and the shim is only in the `moco` binary. Without the library the build
-stops at the first proc macro (`zerofrom-derive`: undefined `_getentropy`). With both, the binary uses the shim's
-definitions and nothing clashes.
-
-Without rustup, `rust-toolchain.toml` is ignored. Since archive#100 the pin is MacPorts' version, 1.78.0, so a Lion build
-uses the pinned compiler. MacPorts keeps Rust frozen at 1.78.0 for 10.11 and older; its newer releases need 10.12, so
-1.78 is the newest Rust that builds on Lion. The Lion test VM doesn't boot with 2 vCPUs (tried 2026-11-08), so it stays at 1.
-
-## Regenerating the lockfile
-
-Use a newer cargo with the MSRV-aware fallback resolver, then convert the lockfile back to version 3:
-
-```
-CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable update
-sed -i '' 's/^version = 4$/version = 3/' Cargo.lock   # GNU sed: sed -i
-cargo +1.78.0 build --locked && cargo +1.78.0 test --locked
-```
-
-If a crate fails on 1.78 despite the resolver, it is under-declaring its `rust-version`. Cap it in `Cargo.toml` with a
-comment saying why.
-
-## Writing code for 1.78
-
-Code and examples written for newer Rust may use APIs newer than 1.78. Prefer adding a back-port to the relevant `compat.rs` over editing
-the call site, then run `cargo build`, `cargo test` and `cargo clippy --workspace --all-targets -- -D warnings`.
+rustup can't run on Lion (`rustup-init` needs 10.12+, and Lion's system curl can't negotiate TLS 1.2). MacPorts freezes
+Rust at 1.78.0 for 10.11 and older, so Lion can no longer build current moco natively; build on Mojave (or CI) and copy
+the binary over. The Lion test VM doesn't boot with 2 vCPUs (tried 2026-11-08), so it stays at 1.
 
 ## Verified, and not yet verified
 

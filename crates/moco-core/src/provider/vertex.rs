@@ -43,9 +43,7 @@ mod tests {
 
     #[test]
     fn dispatches_gemini_and_maas_models_with_x_goog_api_key() {
-        let gem_sse = concat!(
-            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n",
-        );
+        let gem_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n";
         let g_srv = serve(vec![sse(gem_sse)]);
         let oai_sse = concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"yo\"}}]}\n\n",

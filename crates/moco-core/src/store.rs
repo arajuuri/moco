@@ -1,5 +1,4 @@
 //! SQLite store. WAL mode, migrations table, JSON columns for variable data.
-use crate::compat::*;
 use crate::id::new_id;
 use crate::permission::{Effect, Rule};
 use rusqlite::{params, Connection, OptionalExtension};

@@ -1,6 +1,6 @@
-# moco supports macOS 10.7 (Lion) through 10.14. 1.78 is the newest Rust every build machine can run (rustup on Linux and
-# Mojave, MacPorts on Lion); its std needs getentropy/clock_gettime, which crates/moco/src/libc_shim.rs supplies for 10.7
-# (issue archive#100). Keep the version in .github/workflows/*.yml in sync.
+# moco supports macOS 10.7 (Lion) through 10.14. Keep the version in .github/workflows/*.yml in sync.
+# crates/moco/src/libc_shim.rs supplies the 10.8+–10.12+ functions std imports, and crates/moco/build.rs
+# passes -mmacosx-version-min=10.7 to override rustc's 10.12 minimum (issue #1).
 [toolchain]
-channel = "1.78.0"
+channel = "1.99.1"
 components = ["clippy"]

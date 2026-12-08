@@ -1,6 +1,5 @@
 //! The TUI model: state, the pure `update` function and `render`. No terminal or engine in here,
 //! so tests drive it with scripted events and read ratatui's test buffer.
-use moco_core::compat::*;
 use crate::human;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use moco_core::engine::Reply;

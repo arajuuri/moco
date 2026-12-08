@@ -2,7 +2,7 @@
 
 A coding agent for the terminal that runs on old Intel Macs: **macOS 10.7 (Lion) through 10.14 (Mojave)**. It is a single Rust binary with no runtime besides the system libraries, so it also works headless over SSH. moco is a clean-room reimplementation of [opencode](https://github.com/anomalyco/opencode), built from a written specification of it (see [NOTICE](NOTICE)).
 
-Most current coding agents need a runtime (Node, Bun, Electron) that these systems cannot load. moco is built with Rust 1.78 and `MACOSX_DEPLOYMENT_TARGET=10.7`, and the same binary runs on every release in that range. Details are in [docs/macos-10.7.md](docs/macos-10.7.md).
+Most current coding agents need a runtime (Node, Bun, Electron) that these systems cannot load. moco is built with Rust 1.99 and `MACOSX_DEPLOYMENT_TARGET=10.7`, and the same binary runs on every release in that range. Details are in [docs/macos-10.7.md](docs/macos-10.7.md).
 
 > **Disclaimer: this software was written by AI and has not been reviewed by humans.**
 > moco was built almost entirely by AI coding agents working from a written specification. No
