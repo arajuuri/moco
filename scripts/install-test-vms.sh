@@ -3,7 +3,7 @@
 # on the Mojave and Lion test VMs (and optionally the Merom Core 2 Duo hardware).
 #
 # Usage:
-#   scripts/install-test-vms.sh [--build] [--core2] [mojave|lion|lion-white|all]
+#   scripts/install-test-vms.sh [--build] [--core2] [--no-sweep] [mojave|lion|lion-white|all]
 #
 # Environment overrides:
 #   MOJAVE_HOST      SSH host alias for Mojave       (default: claudes-mojave)
@@ -11,6 +11,7 @@
 #   LION_WHITE_HOST  SSH host alias for Lion MacBook (default: claudes-lion-white)
 #   REMOTE_REPO      Repo path on Mojave             (default: ~/development/moco)
 #   REMOTE_TARGET    Cargo target dir on Mojave      (default: ~/moco-target, or ~/moco-target-107 with --core2)
+#   SWEEP_DAYS       Days before cargo-sweep prunes Mojave target (default: 7)
 
 set -euo pipefail
 
@@ -19,22 +20,25 @@ LION_HOST="${LION_HOST:-claudes-lion}"
 LION_WHITE_HOST="${LION_WHITE_HOST:-claudes-lion-white}"
 REMOTE_REPO="${REMOTE_REPO:-development/moco}"
 REMOTE_TARGET_OVERRIDE="${REMOTE_TARGET:-}"
+SWEEP_DAYS="${SWEEP_DAYS:-7}"
 
 DO_BUILD=0
 DO_CORE2=0
+DO_SWEEP=1
 TARGET="all"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --build) DO_BUILD=1; shift ;;
         --core2) DO_CORE2=1; shift ;;
+        --no-sweep) DO_SWEEP=0; shift ;;
         mojave|lion|lion-white|all) TARGET="$1"; shift ;;
         -h|--help)
-            sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
-            echo "usage: $0 [--build] [--core2] [mojave|lion|lion-white|all]" >&2
+            echo "usage: $0 [--build] [--core2] [--no-sweep] [mojave|lion|lion-white|all]" >&2
             exit 2
             ;;
     esac
@@ -75,6 +79,10 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
         ssh "$MOJAVE_HOST" "export PATH=\$HOME/.cargo/bin:\$PATH && cd ~/$REMOTE_REPO && MACOSX_DEPLOYMENT_TARGET=10.7 CARGO_TARGET_DIR=\$HOME/$REMOTE_TARGET MOCO_GIT_DESCRIBE='$DESCRIBE' cargo build --release"
         echo "==> Checking deployment target on $MOJAVE_HOST"
         ssh "$MOJAVE_HOST" "otool -l ~/$BUILT_REL | grep -A3 LC_VERSION_MIN_MACOSX"
+    fi
+    if [[ "$DO_SWEEP" -eq 1 ]]; then
+        echo "==> Sweeping stale artifacts in ~/$REMOTE_TARGET on $MOJAVE_HOST (older than ${SWEEP_DAYS}d)"
+        ssh "$MOJAVE_HOST" "export PATH=\$HOME/.cargo/bin:\$PATH && if command -v cargo-sweep >/dev/null 2>&1; then cd ~/$REMOTE_REPO && CARGO_TARGET_DIR=\$HOME/$REMOTE_TARGET cargo sweep --time '$SWEEP_DAYS'; else echo 'note: cargo-sweep not installed on $MOJAVE_HOST (install with: cargo install cargo-sweep --locked)'; fi"
     fi
 fi
 
