@@ -74,4 +74,36 @@ mod tests {
         assert!(o_low.contains("x-goog-api-key: vk-secret"), "{o_req}");
         assert!(!o_low.contains("authorization:"), "{o_req}");
     }
+
+    #[test]
+    fn vertex_gemini_corrupted_thought_signature_retries_with_skip_signature() {
+        let err_body = r#"{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}"#;
+        let ok_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"resumed\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let g_srv = serve(vec![crate::provider::testserver::error(400, err_body, vec![]), sse(ok_sse)]);
+        let o_srv = serve(vec![]);
+        let client = Vertex::new(Some("vk-secret".into()), g_srv.url.clone(), o_srv.url.clone(), BTreeMap::new(), HashSet::new());
+
+        let req = Request {
+            model: "gemini-4-neon".into(),
+            messages: vec![
+                ChatMessage { role: Role::User, content: vec![Block::Text("hi".into())] },
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: vec![
+                        Block::Native { provider: crate::provider::gemini::PROVIDER.into(), data: serde_json::json!({"call_id":"c1","thoughtSignature":"BAD_SIG"}) },
+                        Block::ToolUse { id: "c1".into(), name: "read".into(), input: serde_json::json!({"path":"a.rs"}) },
+                    ],
+                },
+                ChatMessage { role: Role::User, content: vec![Block::ToolResult { id: "c1".into(), content: "ok".into(), is_error: false }] },
+            ],
+            ..Default::default()
+        };
+        let mut evs = vec![];
+        client.stream(&req, &AtomicBool::new(false), &mut |e| evs.push(e)).unwrap();
+        assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(t) if t == "resumed")));
+        let reqs = g_srv.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let second_body: Value = serde_json::from_str(&reqs[1].1).unwrap();
+        assert_eq!(second_body["contents"][1]["parts"][0]["thoughtSignature"], crate::provider::gemini::SKIP_SIGNATURE);
+    }
 }

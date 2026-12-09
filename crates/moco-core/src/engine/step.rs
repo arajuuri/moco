@@ -154,6 +154,11 @@ impl Engine {
             // changes the prefix of earlier requests.
             append_user_text(&mut messages, r);
         }
+        // Nothing for the model to answer (e.g., resuming a session whose last message is an assistant reply):
+        // Gemini and other providers reject requests ending with a model turn.
+        if messages.is_empty() || messages.last().is_some_and(|m| m.role == Role::Assistant) {
+            return Ok(Err(StepOutcome::Done));
+        }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let lazy: Vec<PathBuf> = self.store().instruction_paths(sid)?.into_iter().map(PathBuf::from).collect();
         let loaded = instructions::load(&self.cfg.app_dir, std::path::Path::new(&session.directory), &self.cfg.instructions, &lazy);
