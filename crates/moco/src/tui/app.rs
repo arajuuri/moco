@@ -8,7 +8,9 @@ use moco_core::provider::Usage;
 use moco_core::tools::{Question, Todo};
 use ratatui::{prelude::*, widgets::*};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use super::glyphs::Glyphs;
 use super::keys::{KeyAction, Keymap};
 use super::md;
@@ -60,6 +62,10 @@ pub enum AppEvent {
     OpDone(Result<String, String>),
     /// A suggested next message arrived for the turn numbered `turn` (see `App::suggest_turn`).
     Suggestion { turn: u64, text: String },
+    /// MCP OAuth sign-in: the authorization URL is ready to display.
+    McpAuthUrl { url: String },
+    /// MCP OAuth sign-in finished (or failed / cancelled).
+    McpAuthDone { name: String, result: Result<(), String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +286,16 @@ pub struct Permission {
     pub view: std::cell::Cell<(usize, usize)>,
 }
 
+/// Interactive MCP OAuth sign-in prompt: shows the URL while listening for the loopback callback
+/// or letting the user paste the redirect URL.
+pub struct McpAuth {
+    pub name: String,
+    pub url: Option<String>,
+    pub input: String,
+    pub submit: Sender<String>,
+    pub cancel: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct RunUsage {
     usage: Usage,
@@ -300,6 +316,7 @@ pub struct App {
     pub scroll: usize,
     pub dialogs: VecDeque<Permission>,
     pub forms: VecDeque<Form>,
+    pub auth: Option<McpAuth>,
     pub picker: Option<Picker>,
     pub viewer: Option<Viewer>,
     pub model: String,
@@ -376,6 +393,7 @@ impl App {
             scroll: 0,
             dialogs: VecDeque::new(),
             forms: VecDeque::new(),
+            auth: None,
             picker: None,
             viewer: None,
             model: model.to_string(),
@@ -466,6 +484,8 @@ impl App {
             AppEvent::Paste(s) => {
                 if let Some(Permission { feedback: Some(f), .. }) = self.dialogs.front_mut() {
                     f.push_str(&s.replace(['\r', '\n'], " "));
+                } else if let Some(a) = &mut self.auth {
+                    a.input.push_str(&s.replace(['\r', '\n'], ""));
                 } else {
                     self.paste(&s);
                     self.refresh_popup();
@@ -537,6 +557,22 @@ impl App {
                     self.suggestion = Some(text);
                 }
             }
+            AppEvent::McpAuthUrl { url } => {
+                if let Some(name) = self.auth.as_mut().map(|a| {
+                    a.url = Some(url.clone());
+                    a.name.clone()
+                }) {
+                    self.push_info(format!("sign in to '{name}' at: {url}"));
+                }
+            }
+            AppEvent::McpAuthDone { name, result } => {
+                let was_open = self.auth.take().is_some();
+                match result {
+                    Ok(()) => self.push_info(format!("signed in to '{name}'")),
+                    Err(e) if e == "cancelled" && !was_open => {}
+                    Err(e) => self.rows.push(Row::Error(format!("sign-in failed: {e}"))),
+                }
+            }
         }
         Action::None
     }
@@ -559,7 +595,7 @@ impl App {
     /// not while the user is in a picker, a viewer or a dialog: the run starts when that closes. Text in the composer is
     /// left alone either way.
     pub fn can_resume(&self) -> bool {
-        !self.running && self.picker.is_none() && self.viewer.is_none() && self.dialogs.is_empty() && self.forms.is_empty()
+        !self.running && self.picker.is_none() && self.viewer.is_none() && self.dialogs.is_empty() && self.forms.is_empty() && self.auth.is_none()
     }
 
     /// Is the user probably not looking? The terminal's own focus reports decide when it sends them;
@@ -948,6 +984,9 @@ impl App {
         if !self.forms.is_empty() {
             return self.form_key(k);
         }
+        if self.auth.is_some() {
+            return self.auth_key(k);
+        }
         if self.viewer.is_some() {
             return self.viewer_key(k);
         }
@@ -1169,7 +1208,7 @@ impl App {
 
     /// Is a dialog, form or picker taking the keys?
     pub fn modal(&self) -> bool {
-        !self.dialogs.is_empty() || !self.forms.is_empty() || self.picker.is_some() || self.viewer.is_some()
+        !self.dialogs.is_empty() || !self.forms.is_empty() || self.auth.is_some() || self.picker.is_some() || self.viewer.is_some()
     }
 
     pub fn open_picker(&mut self, p: Picker) {
@@ -1407,6 +1446,32 @@ impl App {
             self.push_info(format!("{} {}: {}", d.action, d.resources.join(", "), what));
             let _ = d.reply.send(reply);
         }
+    }
+
+    fn auth_key(&mut self, k: KeyEvent) -> Action {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if k.code == KeyCode::Esc || (ctrl && k.code == KeyCode::Char('c')) {
+            if let Some(a) = self.auth.take() {
+                a.cancel.store(true, Ordering::Relaxed);
+                self.push_info(format!("cancelled sign-in to '{}'", a.name));
+            }
+            return Action::None;
+        }
+        let Some(a) = &mut self.auth else { return Action::None };
+        match k.code {
+            KeyCode::Enter if a.url.is_some() && !a.input.trim().is_empty() => {
+                let text = a.input.trim().to_string();
+                a.input.clear();
+                let _ = a.submit.send(text);
+            }
+            KeyCode::Backspace => {
+                a.input.pop();
+            }
+            KeyCode::Char('u') if ctrl => a.input.clear(),
+            KeyCode::Char(c) if !ctrl => a.input.push(c),
+            _ => {}
+        }
+        Action::None
     }
 
     // ---- rendering ----
@@ -1764,6 +1829,35 @@ impl App {
                 None => v.push(Line::styled(if q.multiple { "Space toggles, Enter confirms, 1-9 toggles, Esc dismisses" } else { "Enter or 1-9 selects, Esc dismisses" }, t.dim)),
             }
             let title = Line::from(vec![Span::styled(format!(" question {}/{} ", f.qi + 1, f.questions.len()), t.accent.add_modifier(Modifier::BOLD))]);
+            return Some((title, v, cursor, t.accent));
+        }
+        if let Some(a) = &self.auth {
+            let title = Line::from(vec![Span::styled(format!(" {} sign in to {} ", g.run, a.name), t.accent.add_modifier(Modifier::BOLD))]);
+            let mut v = vec![];
+            let mut cursor = None;
+            match &a.url {
+                None => {
+                    v.push(Line::styled(format!("connecting to '{}'...", a.name), t.dim));
+                    v.push(Line::default());
+                    v.push(Line::from(vec![key("Esc"), Span::styled(" cancel", t.dim)]));
+                }
+                Some(url) => {
+                    let card = t.code.patch(t.panel);
+                    v.push(Line::styled("Open this address in a browser:", t.dim));
+                    for l in wrap(url, inner_w.saturating_sub(2).max(1)) {
+                        v.push(fill(vec![Span::styled(format!(" {l}"), card)], inner_w, t.panel));
+                    }
+                    v.push(Line::default());
+                    v.push(Line::styled("Or paste the redirect URL (for SSH / another machine):", t.dim));
+                    let prompt = format!("{} ", g.prompt);
+                    let row = v.len() as u16;
+                    let col = (display_width(&prompt) + display_width(&a.input)) as u16;
+                    v.push(Line::from(vec![Span::styled(prompt, t.accent), Span::raw(a.input.clone())]));
+                    cursor = Some((col, row));
+                    v.push(Line::from(vec![key("Enter"), Span::styled(" submit pasted URL   ", t.dim), key("Esc"), Span::styled(" cancel", t.dim)]));
+                }
+            }
+            let _ = max_h;
             return Some((title, v, cursor, t.accent));
         }
         if let Some(p) = &self.picker {
@@ -2136,7 +2230,7 @@ fn render_viewer(f: &mut Frame, app: &mut App) {
 }
 
 pub fn render(f: &mut Frame, app: &mut App) {
-    if app.viewer.is_some() && app.dialogs.is_empty() && app.forms.is_empty() {
+    if app.viewer.is_some() && app.dialogs.is_empty() && app.forms.is_empty() && app.auth.is_none() {
         return render_viewer(f, app);
     }
     let t = app.theme.clone();
@@ -3348,5 +3442,43 @@ mod tests {
             })
             .collect();
         assert!(frames.windows(2).all(|w| w[0] != w[1]), "the spinner moves on every tick of a running turn");
+    }
+
+    #[test]
+    fn mcp_auth_shows_url_accepts_pasted_redirect_and_cancels() {
+        let mut a = App::new("m", "build");
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        a.auth = Some(McpAuth { name: "cloud".into(), url: None, input: String::new(), submit: tx, cancel: cancel.clone() });
+        assert!(a.modal());
+        assert!(screen(&mut a, 80, 14).join("\n").contains("connecting to 'cloud'"));
+
+        a.update(AppEvent::McpAuthUrl { url: "https://auth.example/authorize?state=S".into() });
+        let s = screen(&mut a, 80, 16).join("\n");
+        assert!(s.contains("https://auth.example/authorize?state=S"), "{s}");
+        assert!(s.contains("paste the redirect URL"), "{s}");
+
+        // Empty Enter does not submit.
+        press(&mut a, KeyCode::Enter);
+        assert!(rx.try_recv().is_err());
+
+        // Pasting a URL (even with newlines) and pressing Enter submits it.
+        a.update(AppEvent::Paste("http://127.0.0.1:9/callback?code=abc&state=S\n".into()));
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(rx.try_recv().unwrap(), "http://127.0.0.1:9/callback?code=abc&state=S");
+
+        a.update(AppEvent::McpAuthDone { name: "cloud".into(), result: Ok(()) });
+        assert!(a.auth.is_none());
+        assert!(matches!(a.rows.last(), Some(Row::Info(m)) if m == "signed in to 'cloud'"));
+
+        // Esc cancels and ignores the trailing "cancelled" error.
+        let (tx2, _rx2) = channel();
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        a.auth = Some(McpAuth { name: "cloud".into(), url: Some("https://auth.example/a".into()), input: String::new(), submit: tx2, cancel: cancel2.clone() });
+        press(&mut a, KeyCode::Esc);
+        assert!(a.auth.is_none() && cancel2.load(Ordering::Relaxed));
+        let count_before = a.rows.len();
+        a.update(AppEvent::McpAuthDone { name: "cloud".into(), result: Err("cancelled".into()) });
+        assert_eq!(a.rows.len(), count_before, "cancelled result after Esc should not append an error");
     }
 }

@@ -17,6 +17,8 @@ pub enum Effect {
     Compact,
     /// A prompt was queued; start a run if none is going.
     Enqueued,
+    /// Sign in to a remote MCP server with OAuth on a worker thread.
+    McpAuth(String),
 }
 
 pub const NAMES: &[(&str, &str)] = &[
@@ -641,8 +643,17 @@ pub fn run(host: &Host, app: &mut App, sid: &str, agent: &str, name: &str, args:
                     Ok(false) => app.push_info(format!("no stored sign-in for '{}'", n.trim())),
                     Err(e) => err(app, e),
                 }
-            } else if args.starts_with("auth") {
-                err(app, "signing in needs a browser address and a paste prompt: run `moco --plain` and use /mcp auth <name>");
+            } else if let Some(n) = args.strip_prefix("auth") {
+                let name = n.trim();
+                if name.is_empty() {
+                    err(app, "usage: /mcp auth <name>");
+                    return Some(Effect::None);
+                }
+                if app.auth.is_some() {
+                    err(app, "a sign-in is already in progress");
+                    return Some(Effect::None);
+                }
+                return Some(Effect::McpAuth(name.to_string()));
             }
             for i in m.status() {
                 app.push_info(format!("  {:<14} {}   [{}]", i.name, moco_core::mcp::manager::describe(&i), crate::clip(&i.command, 50)));

@@ -386,8 +386,8 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
                         builtin::stored_ok(&mut app, "the agent and model of this session (they stay switched after the custom command)", a.and(m));
                     }
                 }
-                if matches!(ev, AppEvent::Delivered) {
-                    // The engine moved waiting prompts into the conversation: show them before what follows.
+                if matches!(ev, AppEvent::Delivered | AppEvent::McpAuthDone { .. }) {
+                    // The engine moved waiting prompts into the conversation, or an MCP server finished signing in.
                     sync_queue(&mut app, &sid);
                     last_sync = std::time::Instant::now();
                 }
@@ -623,6 +623,34 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
                                                     let _ = done_tx.send(AppEvent::OpDone(r));
                                                 });
                                             }
+                                            Some(builtin::Effect::McpAuth(name)) => {
+                                                if let Some(m) = host.manager.clone() {
+                                                    let auth_cancel = Arc::new(AtomicBool::new(false));
+                                                    let (paste_tx, paste_rx) = channel::<String>();
+                                                    app.auth = Some(app::McpAuth {
+                                                        name: name.clone(),
+                                                        url: None,
+                                                        input: String::new(),
+                                                        submit: paste_tx,
+                                                        cancel: auth_cancel.clone(),
+                                                    });
+                                                    let ev_tx = tx.clone();
+                                                    scope.spawn(move || {
+                                                        let show = |url: &str| {
+                                                            let _ = ev_tx.send(AppEvent::McpAuthUrl { url: url.to_string() });
+                                                        };
+                                                        let open = |url: &str| {
+                                                            let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                                                            let _ = std::process::Command::new(opener).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                                                        };
+                                                        let paste = || None;
+                                                        let poll = || paste_rx.try_recv().ok();
+                                                        let io = moco_core::mcp::oauth::LoginIo { show: &show, open: &open, paste: &paste, poll_paste: Some(&poll), cancel: &auth_cancel };
+                                                        let result = m.authorize(&name, &io);
+                                                        let _ = ev_tx.send(AppEvent::McpAuthDone { name, result });
+                                                    });
+                                                }
+                                            }
                                             _ => {}
                                         }
                                         refresh_status(&mut app, &sid);
@@ -676,6 +704,9 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
         stop.store(true, Ordering::Relaxed);
         app.dialogs.clear(); // dropping the senders rejects whatever the run was waiting on
         app.forms.clear();
+        if let Some(a) = app.auth.take() {
+            a.cancel.store(true, Ordering::Relaxed);
+        }
         if app.running {
             loop {
                 match rx.recv_timeout(Duration::from_secs(1)) {
