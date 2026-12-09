@@ -297,7 +297,10 @@ pub(crate) fn log_http_error(provider: &str, status: u16, retry_after: Option<u6
 /// Connect timeout of the shared HTTP agent.
 pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// Read timeout of the shared HTTP agent (also bounds a stalled stream).
-pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Kept at 5 minutes so reasoning models that think silently before sending
+/// headers or the next SSE chunk do not fail prematurely; user cancellation
+/// still aborts within `CANCEL_POLL` (50 ms).
+pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The HTTP agent every adapter uses, so timeouts are configured in one place. It follows no redirects: ureq strips
 /// only `authorization` and `cookie` on a redirect, so `x-api-key`, `x-goog-api-key` and configured headers would
@@ -541,7 +544,7 @@ mod agent_tests {
     #[test]
     fn shared_agent_timeouts() {
         assert_eq!(CONNECT_TIMEOUT, std::time::Duration::from_secs(20));
-        assert_eq!(READ_TIMEOUT, std::time::Duration::from_secs(120));
+        assert_eq!(READ_TIMEOUT, std::time::Duration::from_secs(300));
         // ureq exposes no getters, so just check the agent builds and can prepare a request.
         let _ = new_agent().post("http://127.0.0.1:1/");
     }
@@ -652,7 +655,7 @@ mod cancel_tests {
     }
 
     /// Esc while the request waits for response headers, and while a started stream goes quiet: the adapter returns
-    /// `Interrupted` within a moment, not after the 120 s read timeout.
+    /// `Interrupted` within a moment, not after the 300 s read timeout.
     #[test]
     fn cancel_is_honored_while_waiting_for_headers_and_during_a_stalled_stream() {
         for head in [None, Some("data: {\"type\":\"ping\"}\n\n")] {
