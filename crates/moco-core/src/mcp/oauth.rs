@@ -347,13 +347,17 @@ pub fn parse_pasted(text: &str, expected_state: &str) -> Result<String, String> 
     if t.is_empty() { Err("nothing was pasted".into()) } else { Ok(t.to_string()) }
 }
 
-/// Wait for the browser to hit `http://127.0.0.1:<port>/callback`. Answers the request with a small page.
-fn wait_callback(listener: &TcpListener, state: &str, timeout: Duration, cancel: &AtomicBool) -> Result<String, String> {
+/// Wait for the browser to hit `http://127.0.0.1:<port>/callback`, or for a pasted redirect URL.
+/// Answers the request with a small page.
+fn wait_callback(listener: &TcpListener, state: &str, timeout: Duration, cancel: &AtomicBool, poll_paste: Option<&dyn Fn() -> Option<String>>) -> Result<String, String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let end = Instant::now() + timeout;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
+        }
+        if let Some(text) = poll_paste.and_then(|f| f()) {
+            return parse_pasted(&text, state);
         }
         if Instant::now() >= end {
             return Err("timed out waiting for the browser".into());
@@ -398,6 +402,8 @@ pub struct LoginIo<'a> {
     pub open: &'a dyn Fn(&str),
     /// Ask whether the user wants to paste the redirect URL instead of waiting for the browser; `None` means wait.
     pub paste: &'a dyn Fn() -> Option<String>,
+    /// Non-blocking check for a pasted redirect URL while waiting for the browser callback (for interactive UIs).
+    pub poll_paste: Option<&'a dyn Fn() -> Option<String>>,
     pub cancel: &'a AtomicBool,
 }
 
@@ -453,12 +459,15 @@ pub fn login(app_dir: &Path, server_url: &str, headers: &std::collections::BTree
     let resource = canonical_resource(server_url);
     let scope = cfg.scope.as_deref().or(meta.scopes.as_deref());
     let url = authorization_url(&meta, &client_id, &redirect_uri, &challenge, &state, scope, &resource);
+    if io.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
     crate::log_info!("mcp", "oauth: waiting for the browser sign-in (the authorization URL is not logged)");
     (io.show)(&url);
     (io.open)(&url);
     let code = match (io.paste)() {
         Some(text) => parse_pasted(&text, &state),
-        None => wait_callback(&listener, &state, timeout, io.cancel),
+        None => wait_callback(&listener, &state, timeout, io.cancel, io.poll_paste),
     }
     .inspect_err(|e| crate::log_warn!("mcp", "oauth: sign-in to {server_url} did not complete: {e}"))?;
 

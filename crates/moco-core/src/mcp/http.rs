@@ -695,7 +695,7 @@ mod tests {
                 _ => None,
             }
         };
-        let io = LoginIo { show: &show, open: &open, paste: &paste, cancel: &cancel };
+        let io = LoginIo { show: &show, open: &open, paste: &paste, poll_paste: None, cancel: &cancel };
         oauth::login(app, &fake.url(), &Default::default(), cfg, Duration::from_secs(20), &io)
     }
 
@@ -800,7 +800,7 @@ mod tests {
         // The user never comes back: cancelling ends the wait.
         let cancel = AtomicBool::new(true);
         let (show, open, paste) = (|_: &str| {}, |_: &str| {}, || -> Option<String> { None });
-        let io = LoginIo { show: &show, open: &open, paste: &paste, cancel: &cancel };
+        let io = LoginIo { show: &show, open: &open, paste: &paste, poll_paste: None, cancel: &cancel };
         assert_eq!(oauth::login(&tmp(), &fake.url(), &Default::default(), &OAuthConfig::default(), Duration::from_secs(20), &io), Err("cancelled".to_string()));
         let _ = std::fs::remove_dir_all(app);
         let _ = std::fs::remove_dir_all(app3);
@@ -826,7 +826,7 @@ mod tests {
                 let _ = ureq::get(&browser_redirect(&u)).call();
             });
         };
-        let io = LoginIo { show: &show, open: &open, paste: &paste, cancel: &cancel };
+        let io = LoginIo { show: &show, open: &open, paste: &paste, poll_paste: None, cancel: &cancel };
         m.authorize("cloud", &io).unwrap();
         assert_eq!(m.status()[0].status, Status::Connected);
         assert_eq!(m.status()[0].tools, 6);
@@ -840,6 +840,29 @@ mod tests {
         assert_eq!(m.logout("cloud"), Ok(false), "nothing left to forget");
         assert!(m.authorize("nope", &io).is_err() && m.logout("nope").is_err());
         m.shutdown();
+        fake.clean();
+        let _ = std::fs::remove_dir_all(app);
+    }
+
+    #[test]
+    fn poll_paste_completes_sign_in_while_listening() {
+        let Some(fake) = Fake::start(&["--auth"]) else { return eprintln!("skipped: python3 not available") };
+        let app = tmp();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let show = |u: &str| {
+            let redirect = browser_redirect(u);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = tx.send(redirect);
+            });
+        };
+        let (open, paste) = (|_: &str| {}, || -> Option<String> { None });
+        let poll = || rx.try_recv().ok();
+        let io = LoginIo { show: &show, open: &open, paste: &paste, poll_paste: Some(&poll), cancel: &cancel };
+        oauth::login(&app, &fake.url(), &Default::default(), &OAuthConfig::default(), Duration::from_secs(20), &io).unwrap();
+        assert!(oauth::load(&app, &fake.url()).is_some());
         fake.clean();
         let _ = std::fs::remove_dir_all(app);
     }

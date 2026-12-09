@@ -1350,7 +1350,7 @@ fn main() {
                         let line = term.read_line("If your browser is on another machine, paste the address it ended up on here (it starts with http://127.0.0.1). Otherwise press Enter and finish in the browser: ")?;
                         (!line.trim().is_empty()).then(|| line.trim().to_string())
                     };
-                    let io = LoginIo { show: &show, open: &open, paste: &paste, cancel: &CANCEL };
+                    let io = LoginIo { show: &show, open: &open, paste: &paste, poll_paste: None, cancel: &CANCEL };
                     match m.authorize(name, &io) {
                         Ok(()) => println!("{DIM}signed in to '{name}'{RESET}"),
                         Err(e) => println!("{RED}sign-in failed: {e}{RESET}"),
