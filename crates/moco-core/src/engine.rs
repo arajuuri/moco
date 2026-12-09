@@ -1753,6 +1753,70 @@ mod tests {
     }
 
     #[test]
+    fn resume_ending_with_assistant_turn_does_not_call_provider() {
+        let f = fixture(vec![text("should not be called")]);
+        {
+            let st = f.engine.store();
+            st.add_message(&f.session.id, "user", &json!({"text":"hi"})).unwrap();
+            st.add_message(&f.session.id, "assistant", &json!({"finish":"interrupted","parts":[{"type":"text","text":"partial"}]})).unwrap();
+            assert!(st.claim(&f.session.id).unwrap());
+            st.orphan_claim(&f.session.id);
+            assert_eq!(st.recover_claims(3).unwrap(), std::slice::from_ref(&f.session.id));
+        }
+        let ui = TestUi::default();
+        assert_eq!(f.engine.run(&f.session.id, &ui, &AtomicBool::new(false), true).unwrap(), RunOutcome::Idle);
+        assert_eq!(f.fake.calls(), 0, "must not send a request ending with a model turn");
+    }
+
+    #[test]
+    fn gemini_session_resume_recovers_from_corrupted_thought_signature() {
+        use crate::provider::gemini::{Gemini, PROVIDER, SKIP_SIGNATURE};
+        use crate::provider::testserver::{error, serve, sse};
+
+        let dir = std::env::temp_dir().join(crate::id::new_id("moco-gem-resume"));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let err_body = r#"{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}"#;
+        let ok_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"resumed ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let server = serve(vec![error(400, err_body, vec![]), sse(ok_sse)]);
+
+        let mut cfg = EngineConfig::new("gemini-4-neon", dir.join("app"));
+        cfg.agents = crate::agent::builtin_for(crate::permission::PermissionMode::Auto);
+        let store = Store::open_memory().unwrap();
+        let session = store.create_session(dir.join("work").to_str().unwrap(), "build").unwrap();
+        store.set_title(&session.id, "t").unwrap();
+        store.add_message(&session.id, "user", &json!({"text":"read a.txt"})).unwrap();
+        store
+            .add_message(
+                &session.id,
+                "assistant",
+                &json!({
+                    "parts": [
+                        {"type":"native","provider":PROVIDER,"data":{"call_id":"call_1","thoughtSignature":"STALE_SIG"}},
+                        {"type":"tool","id":"call_1","name":"read","input":{"path":"a.txt"},"state":{"status":"running"}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert!(store.claim(&session.id).unwrap());
+        store.orphan_claim(&session.id);
+        assert_eq!(store.recover_claims(3).unwrap(), std::slice::from_ref(&session.id));
+
+        let provider = Gemini::new(Some("AIza-test".into()), server.url.clone(), std::collections::BTreeMap::new());
+        let engine = Engine::new(store, Box::new(provider), cfg).share();
+        let ui = TestUi::default();
+        assert_eq!(engine.run(&session.id, &ui, &AtomicBool::new(false), true).unwrap(), RunOutcome::Idle);
+        assert!(ui.log().iter().any(|l| l.contains("text:resumed ok")));
+
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let first: Value = serde_json::from_str(&reqs[0].1).unwrap();
+        let second: Value = serde_json::from_str(&reqs[1].1).unwrap();
+        assert_eq!(first["contents"][1]["parts"][0]["thoughtSignature"], "STALE_SIG");
+        assert_eq!(second["contents"][1]["parts"][0]["thoughtSignature"], SKIP_SIGNATURE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn busy_session_is_not_run_twice() {
         let f = fixture(vec![]);
         assert!(f.engine.store().claim(&f.session.id).unwrap());

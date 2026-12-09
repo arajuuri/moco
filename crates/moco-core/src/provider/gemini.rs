@@ -102,6 +102,10 @@ pub fn clean_schema(v: &Value) -> Value {
 }
 
 pub fn build_body(req: &Request) -> Value {
+    build_body_inner(req, true)
+}
+
+fn build_body_inner(req: &Request, replay_signatures: bool) -> Value {
     // Function results are matched by name; calls only carry our own ids.
     let names: HashMap<&str, &str> = req.messages.iter().flat_map(|m| &m.content).filter_map(|b| if let Block::ToolUse { id, name, .. } = b { Some((id.as_str(), name.as_str())) } else { None }).collect();
     let mut contents: Vec<Value> = vec![];
@@ -127,14 +131,17 @@ pub fn build_body(req: &Request) -> Value {
                 }
             }
             Role::Assistant => {
-                let signatures: HashMap<&str, &str> = m
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        Block::Native { provider, data } if provider == PROVIDER => Some((data["call_id"].as_str()?, data["thoughtSignature"].as_str()?)),
-                        _ => None,
-                    })
-                    .collect();
+                let signatures: HashMap<&str, &str> = if replay_signatures {
+                    m.content
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Native { provider, data } if provider == PROVIDER => Some((data["call_id"].as_str()?, data["thoughtSignature"].as_str()?)),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
                 let mut parts: Vec<Value> = vec![];
                 let mut first_call = true;
                 for b in &m.content {
@@ -293,8 +300,27 @@ impl Parser {
     }
 }
 
-impl Provider for Gemini {
-    fn stream(&self, req: &Request, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Result<(), ProviderError> {
+fn is_thought_signature_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("thought signature") || lower.contains("thought_signature") || lower.contains("thoughtsignature")
+}
+
+fn has_replayed_signatures(req: &Request) -> bool {
+    req.messages.iter().any(|m| {
+        m.role == Role::Assistant
+            && m.content.iter().any(|b| match b {
+                Block::Native { provider, data } if provider == PROVIDER => {
+                    let Some(cid) = data["call_id"].as_str() else { return false };
+                    let Some(sig) = data["thoughtSignature"].as_str() else { return false };
+                    sig != SKIP_SIGNATURE && m.content.iter().any(|tb| matches!(tb, Block::ToolUse { id, .. } if id == cid))
+                }
+                _ => false,
+            })
+    })
+}
+
+impl Gemini {
+    fn stream_once(&self, req: &Request, replay_signatures: bool, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Result<(), ProviderError> {
         let model = req.model.strip_prefix("models/").unwrap_or(&req.model);
         let url = format!("{}/models/{model}:streamGenerateContent?alt=sse", self.base_url);
         let mut call = self.agent.post(&url).set("content-type", "application/json");
@@ -304,7 +330,7 @@ impl Provider for Gemini {
         for (k, v) in self.headers.iter().chain(req.overlay.headers.iter().map(|(k, v)| (k, v))) {
             call = call.set(k, v);
         }
-        let body = build_body(req).to_string();
+        let body = build_body_inner(req, replay_signatures).to_string();
         let mut shown: Vec<(&str, &str)> = self.api_key.iter().map(|k| ("x-goog-api-key", k.as_str())).collect();
         shown.extend(self.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(req.overlay.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
         super::trace_http("gemini", &url, &shown, &body);
@@ -323,6 +349,23 @@ impl Provider for Gemini {
             }
             None if parser.done => Ok(()),
             None => Err(ProviderError::Transport { kind: TransportKind::Other, message: "stream ended before the model finished".into() }),
+        }
+    }
+}
+
+impl Provider for Gemini {
+    fn stream(&self, req: &Request, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Result<(), ProviderError> {
+        let mut emitted = false;
+        let res = self.stream_once(req, true, cancel, &mut |ev| {
+            emitted = true;
+            on_event(ev);
+        });
+        match res {
+            Err(ProviderError::InvalidRequest(ref msg)) if !emitted && !cancel.load(std::sync::atomic::Ordering::Relaxed) && is_thought_signature_error(msg) && has_replayed_signatures(req) => {
+                crate::log_warn!("gemini", "replayed thoughtSignature rejected ({msg}); retrying with {SKIP_SIGNATURE}");
+                self.stream_once(req, false, cancel, on_event)
+            }
+            other => other,
         }
     }
 }
@@ -542,5 +585,49 @@ mod tests {
         let (head, _) = server.requests.lock().unwrap()[0].clone();
         assert!(head.starts_with("POST /models/gemini-y:streamGenerateContent"), "{head}");
         assert!(!head.to_lowercase().contains("x-goog-api-key"));
+    }
+
+    #[test]
+    fn corrupted_thought_signature_retries_with_skip_signature() {
+        let ok_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"recovered\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let err_body = r#"{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}"#;
+        let server = serve(vec![error(400, err_body, vec![]), sse(ok_sse)]);
+        let p = Gemini::new(Some("AIza-test".into()), format!("{}/v1beta", server.url), BTreeMap::new());
+        let mut events = vec![];
+        p.stream(&request(), &AtomicBool::new(false), &mut |e| events.push(e)).unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::TextDelta(t) if t == "recovered")));
+
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "expected initial attempt plus SKIP_SIGNATURE retry");
+        let first_body: Value = serde_json::from_str(&reqs[0].1).unwrap();
+        let second_body: Value = serde_json::from_str(&reqs[1].1).unwrap();
+        assert_eq!(first_body["contents"][1]["parts"][1]["thoughtSignature"], "SIG1");
+        assert!(first_body["contents"][1]["parts"][2].get("thoughtSignature").is_none());
+        assert_eq!(second_body["contents"][1]["parts"][1]["thoughtSignature"], SKIP_SIGNATURE);
+        assert!(second_body["contents"][1]["parts"][2].get("thoughtSignature").is_none());
+    }
+
+    #[test]
+    fn corrupted_thought_signature_sse_error_retries_with_skip_signature() {
+        let sse_err = "data: {\"error\":{\"code\":400,\"message\":\"Corrupted thought signature.\",\"status\":\"INVALID_ARGUMENT\"}}\n\n";
+        let ok_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let server = serve(vec![sse(sse_err), sse(ok_sse)]);
+        let p = Gemini::new(Some("AIza-test".into()), format!("{}/v1beta", server.url), BTreeMap::new());
+        let mut events = vec![];
+        p.stream(&request(), &AtomicBool::new(false), &mut |e| events.push(e)).unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::TextDelta(t) if t == "ok")));
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn corrupted_thought_signature_does_not_retry_when_already_skipped() {
+        let err_body = r#"{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}"#;
+        let server = serve(vec![error(400, err_body, vec![]), sse("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"should not reach\"}]},\"finishReason\":\"STOP\"}]}\n\n")]);
+        let p = Gemini::new(Some("AIza-test".into()), format!("{}/v1beta", server.url), BTreeMap::new());
+        let mut r = request();
+        r.messages[1].content.retain(|b| !matches!(b, Block::Native { .. }));
+        let err = p.stream(&r, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        assert!(matches!(err, ProviderError::InvalidRequest(ref m) if m.contains("Corrupted thought signature")));
+        assert_eq!(server.requests.lock().unwrap().len(), 1, "already used SKIP_SIGNATURE, must not retry");
     }
 }
