@@ -282,8 +282,12 @@ pub fn shape_openai_responses(body: &mut Value, req: &Request) {
 
 pub fn shape_gemini(body: &mut Value, req: &Request) {
     if let Some(e) = req.effort.as_deref() {
-        let cfg = if req.model.contains("gemini-3") {
-            json!({"thinkingLevel": e, "includeThoughts": true})
+        let cfg = if req.model.contains("gemini-3") || req.model.contains("gemini-4") {
+            let level = match e {
+                "max" => "high",
+                other => other,
+            };
+            json!({"thinkingLevel": level, "includeThoughts": true})
         } else {
             let budget = match e {
                 "low" => 1_024,
@@ -294,6 +298,10 @@ pub fn shape_gemini(body: &mut Value, req: &Request) {
             json!({"thinkingBudget": budget, "includeThoughts": true})
         };
         body["generationConfig"]["thinkingConfig"] = cfg;
+    } else if req.model.contains("gemini-3") || req.model.contains("gemini-4") {
+        // Ask Gemini 3/4 reasoning models to stream thought chunks even when no
+        // effort level is selected, so long thinking does not look idle.
+        body["generationConfig"]["thinkingConfig"] = json!({"includeThoughts": true});
     }
     finish(body, req);
 }
@@ -422,6 +430,15 @@ mod tests {
         assert_eq!(b["generationConfig"], json!({"maxOutputTokens": 5, "thinkingConfig": {"thinkingBudget": 8192, "includeThoughts": true}}));
         let mut b = json!({"generationConfig": {}});
         shape_gemini(&mut b, &req("gemini-3-pro", Some("high")));
+        assert_eq!(b["generationConfig"]["thinkingConfig"], json!({"thinkingLevel": "high", "includeThoughts": true}));
+        let mut b = json!({"generationConfig": {}});
+        shape_gemini(&mut b, &req("gemini-4-neon", None));
+        assert_eq!(b["generationConfig"]["thinkingConfig"], json!({"includeThoughts": true}));
+        let mut b = json!({"generationConfig": {}});
+        shape_gemini(&mut b, &req("gemini-4-neon", Some("medium")));
+        assert_eq!(b["generationConfig"]["thinkingConfig"], json!({"thinkingLevel": "medium", "includeThoughts": true}));
+        let mut b = json!({"generationConfig": {}});
+        shape_gemini(&mut b, &req("gemini-4-neon", Some("max")));
         assert_eq!(b["generationConfig"]["thinkingConfig"], json!({"thinkingLevel": "high", "includeThoughts": true}));
         // Bedrock Converse
         let mut b = json!({"messages": []});
