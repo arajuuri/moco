@@ -125,9 +125,14 @@ fn build_body_inner(req: &Request, replay_signatures: bool) -> Value {
                         Block::ToolUse { .. } | Block::Native { .. } => {}
                     }
                 }
-                responses.extend(rest);
+                // Gemini/Vertex AI rejects a user turn that mixes `functionResponse` and `text` in the same
+                // `parts` array (400 "Requests ending with a model turn are not supported"), so emit them as
+                // separate consecutive `user` turns when both are present.
                 if !responses.is_empty() {
                     contents.push(json!({"role":"user","parts":responses}));
+                }
+                if !rest.is_empty() {
+                    contents.push(json!({"role":"user","parts":rest}));
                 }
             }
             Role::Assistant => {
@@ -512,10 +517,9 @@ mod tests {
         assert_eq!(c[1]["parts"][1], json!({"functionCall":{"name":"read","args":{"path":"a.rs"}},"thoughtSignature":"SIG1"}), "the signature goes back on its call");
         assert_eq!(c[1]["parts"][2], json!({"functionCall":{"name":"glob","args":{}}}));
         assert_eq!(c[1]["parts"].as_array().unwrap().len(), 3, "another provider's replay data is not sent");
-        // Results are matched by function name, results first, errors marked.
-        assert_eq!(c[2]["parts"][0], json!({"functionResponse":{"name":"read","response":{"output":"1: fn a() {}"}}}));
-        assert_eq!(c[2]["parts"][1], json!({"functionResponse":{"name":"glob","response":{"error":"denied"}}}));
-        assert_eq!(c[2]["parts"][2], json!({"text":"thanks"}));
+        // Results are matched by function name, errors marked, and follow-up user content is split into its own turn.
+        assert_eq!(c[2], json!({"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"1: fn a() {}"}}},{"functionResponse":{"name":"glob","response":{"error":"denied"}}}]}));
+        assert_eq!(c[3], json!({"role":"user","parts":[{"text":"thanks"}]}));
         let decls = &b["tools"][0]["functionDeclarations"];
         assert_eq!(decls[0]["parameters"], json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}));
         assert!(decls[1].get("parameters").is_none(), "no empty object schema for a tool without parameters");
