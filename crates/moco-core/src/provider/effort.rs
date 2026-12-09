@@ -139,7 +139,47 @@ pub fn variants(protocol: Protocol, provider_id: &str, model: &str, reasoning: b
         Protocol::Gemini if reasoning => {
             if model.contains("gemini-3") { own(&["low", "high"]) } else { own(&["low", "medium", "high", "max"]) }
         }
+        Protocol::BedrockConverse => match bedrock_kind(model, reasoning) {
+            Some(BedrockKind::Ergo) => own(ERGO_LEVELS),
+            Some(BedrockKind::Nova2) => {
+                let mut v = own(&["none"]);
+                v.extend(own(NOVA2_LEVELS));
+                v
+            }
+            Some(BedrockKind::GptOss) => own(GPT_OSS_LEVELS),
+            None => vec![],
+        },
         _ => vec![],
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BedrockKind {
+    /// Amazon Ergo (`amazon.ergo-*`): always-on reasoning, `additionalModelRequestFields.reasoning.effort`.
+    Ergo,
+    /// Amazon Nova 2 (`amazon.nova-2*`): `additionalModelRequestFields.reasoningConfig`.
+    Nova2,
+    /// OpenAI GPT-OSS (`openai.gpt-oss-*`): `additionalModelRequestFields.reasoning_effort`.
+    GptOss,
+}
+
+const ERGO_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const NOVA2_LEVELS: &[&str] = &["low", "medium", "high"];
+const GPT_OSS_LEVELS: &[&str] = &["low", "medium", "high"];
+
+fn bedrock_kind(model: &str, reasoning: bool) -> Option<BedrockKind> {
+    if !reasoning {
+        return None;
+    }
+    let m = model.to_lowercase();
+    if m.contains("amazon.ergo-") {
+        Some(BedrockKind::Ergo)
+    } else if m.contains("amazon.nova-2") {
+        Some(BedrockKind::Nova2)
+    } else if m.contains("openai.gpt-oss-") {
+        Some(BedrockKind::GptOss)
+    } else {
+        None
     }
 }
 
@@ -167,9 +207,30 @@ fn finish(body: &mut Value, req: &Request) {
     }
 }
 
-/// Bedrock Converse: only the config overlay. Reasoning controls differ per model family and live in
-/// `additionalModelRequestFields`, which a model's `body` overlay can set; `effort` is not translated yet.
+/// Bedrock Converse: map `effort` into `additionalModelRequestFields` for known reasoning families, then apply
+/// any config `body` overlay. Other families can still be configured via a model's `body` overlay.
 pub fn shape_converse(body: &mut Value, req: &Request) {
+    match bedrock_kind(&req.model, true) {
+        Some(BedrockKind::Ergo) => {
+            // Ergo always reasons; default to medium when no effort level is selected so thinking is requested.
+            let level = req.effort.as_deref().filter(|e| ERGO_LEVELS.contains(e)).unwrap_or("medium");
+            body["additionalModelRequestFields"]["reasoning"] = json!({"effort": level});
+        }
+        Some(BedrockKind::Nova2) => match req.effort.as_deref() {
+            Some("none") => body["additionalModelRequestFields"]["reasoningConfig"] = json!({"type": "disabled"}),
+            Some(e) if NOVA2_LEVELS.contains(&e) => {
+                body["additionalModelRequestFields"]["reasoningConfig"] =
+                    json!({"type": "enabled", "maxReasoningEffort": e});
+            }
+            _ => {}
+        },
+        Some(BedrockKind::GptOss) => {
+            if let Some(e) = req.effort.as_deref().filter(|e| GPT_OSS_LEVELS.contains(e)) {
+                body["additionalModelRequestFields"]["reasoning_effort"] = json!(e);
+            }
+        }
+        None => {}
+    }
     finish(body, req);
 }
 
@@ -268,6 +329,14 @@ mod tests {
         assert_eq!(names(variants(Protocol::OpenAiResponses, "azure", "o4-mini", true)), "low,medium,high");
         assert_eq!(names(variants(Protocol::Gemini, "google", "gemini-2.5-pro", true)), "low,medium,high,max");
         assert_eq!(names(variants(Protocol::Gemini, "google", "gemini-3-pro", true)), "low,high");
+        assert_eq!(names(variants(Protocol::BedrockConverse, "amazon-bedrock", "us.amazon.ergo-1.0", true)), "low,medium,high,xhigh,max");
+        assert_eq!(names(variants(Protocol::BedrockConverse, "amazon-bedrock", "global.amazon.ergo-1.0", true)), "low,medium,high,xhigh,max");
+        assert_eq!(names(variants(Protocol::BedrockConverse, "amazon-bedrock", "amazon.nova-2-lite-v1:0", true)), "none,low,medium,high");
+        assert_eq!(names(variants(Protocol::BedrockConverse, "amazon-bedrock", "us.amazon.nova-2-lite-v1:0", true)), "none,low,medium,high");
+        assert_eq!(names(variants(Protocol::BedrockConverse, "amazon-bedrock", "openai.gpt-oss-120b-1:0", true)), "low,medium,high");
+        assert_eq!(names(variants(Protocol::BedrockConverse, "amazon-bedrock", "us-gov.openai.gpt-oss-20b-1:0", true)), "low,medium,high");
+        assert_eq!(names(variants(Protocol::BedrockConverse, "amazon-bedrock", "amazon.nova-pro-v1:0", false)), "");
+        assert_eq!(names(variants(Protocol::BedrockConverse, "amazon-bedrock", "us.amazon.ergo-1.0", false)), "");
     }
 
     #[test]
@@ -354,6 +423,31 @@ mod tests {
         let mut b = json!({"generationConfig": {}});
         shape_gemini(&mut b, &req("gemini-3-pro", Some("high")));
         assert_eq!(b["generationConfig"]["thinkingConfig"], json!({"thinkingLevel": "high", "includeThoughts": true}));
+        // Bedrock Converse
+        let mut b = json!({"messages": []});
+        shape_converse(&mut b, &req("us.amazon.ergo-1.0", None));
+        assert_eq!(b["additionalModelRequestFields"], json!({"reasoning": {"effort": "medium"}}));
+        let mut b = json!({"messages": []});
+        shape_converse(&mut b, &req("us.amazon.ergo-1.0", Some("xhigh")));
+        assert_eq!(b["additionalModelRequestFields"], json!({"reasoning": {"effort": "xhigh"}}));
+        let mut b = json!({"messages": []});
+        shape_converse(&mut b, &req("us.amazon.ergo-1.0", Some("none")));
+        assert_eq!(b["additionalModelRequestFields"], json!({"reasoning": {"effort": "medium"}}), "Ergo cannot turn reasoning off");
+        let mut b = json!({"messages": []});
+        shape_converse(&mut b, &req("us.amazon.nova-2-lite-v1:0", Some("high")));
+        assert_eq!(b["additionalModelRequestFields"], json!({"reasoningConfig": {"type": "enabled", "maxReasoningEffort": "high"}}));
+        let mut b = json!({"messages": []});
+        shape_converse(&mut b, &req("us.amazon.nova-2-lite-v1:0", Some("none")));
+        assert_eq!(b["additionalModelRequestFields"], json!({"reasoningConfig": {"type": "disabled"}}));
+        let mut b = json!({"messages": []});
+        shape_converse(&mut b, &req("us.amazon.nova-2-lite-v1:0", None));
+        assert_eq!(b.get("additionalModelRequestFields"), None);
+        let mut b = json!({"messages": []});
+        shape_converse(&mut b, &req("openai.gpt-oss-120b-1:0", Some("high")));
+        assert_eq!(b["additionalModelRequestFields"], json!({"reasoning_effort": "high"}));
+        let mut b = json!({"messages": []});
+        shape_converse(&mut b, &req("openai.gpt-oss-120b-1:0", None));
+        assert_eq!(b.get("additionalModelRequestFields"), None);
         // Overlays merge last: objects deeply, null removes, the rest replaces.
         let mut r = req("o3", None);
         r.overlay.body = Some(json!({"temperature": 0.2, "stream_options": {"include_usage": null}, "extra": {"a": 1}}));
