@@ -985,7 +985,7 @@ impl App {
             return self.form_key(k);
         }
         if self.auth.is_some() {
-            return self.auth_key(k);
+            return self.oauth_prompt_key(k);
         }
         if self.viewer.is_some() {
             return self.viewer_key(k);
@@ -1448,7 +1448,7 @@ impl App {
         }
     }
 
-    fn auth_key(&mut self, k: KeyEvent) -> Action {
+    fn oauth_prompt_key(&mut self, k: KeyEvent) -> Action {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if k.code == KeyCode::Esc || (ctrl && k.code == KeyCode::Char('c')) {
             if let Some(a) = self.auth.take() {
