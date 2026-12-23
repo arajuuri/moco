@@ -245,6 +245,8 @@ pub enum Action {
     Dropped { kind: PickKind, value: String },
     /// A prompt typed while a turn runs: steer it into the turn, or queue it for after.
     Enqueue { text: String, shown: String, queue: bool },
+    /// Copy text to the system clipboard (and via OSC 52).
+    Copy(String),
     Interrupt,
     Quit,
 }
@@ -1459,6 +1461,11 @@ impl App {
         }
         let Some(a) = &mut self.auth else { return Action::None };
         match k.code {
+            KeyCode::Char('y') if ctrl => {
+                if let Some(url) = &a.url {
+                    return Action::Copy(url.clone());
+                }
+            }
             KeyCode::Enter if a.url.is_some() && !a.input.trim().is_empty() => {
                 let text = a.input.trim().to_string();
                 a.input.clear();
@@ -1831,34 +1838,15 @@ impl App {
             let title = Line::from(vec![Span::styled(format!(" question {}/{} ", f.qi + 1, f.questions.len()), t.accent.add_modifier(Modifier::BOLD))]);
             return Some((title, v, cursor, t.accent));
         }
-        if let Some(a) = &self.auth {
+        if let Some(a) = self.auth.as_ref().filter(|a| a.url.is_none()) {
             let title = Line::from(vec![Span::styled(format!(" {} sign in to {} ", g.run, a.name), t.accent.add_modifier(Modifier::BOLD))]);
-            let mut v = vec![];
-            let mut cursor = None;
-            match &a.url {
-                None => {
-                    v.push(Line::styled(format!("connecting to '{}'...", a.name), t.dim));
-                    v.push(Line::default());
-                    v.push(Line::from(vec![key("Esc"), Span::styled(" cancel", t.dim)]));
-                }
-                Some(url) => {
-                    let card = t.code.patch(t.panel);
-                    v.push(Line::styled("Open this address in a browser:", t.dim));
-                    for l in wrap(url, inner_w.saturating_sub(2).max(1)) {
-                        v.push(fill(vec![Span::styled(format!(" {l}"), card)], inner_w, t.panel));
-                    }
-                    v.push(Line::default());
-                    v.push(Line::styled("Or paste the redirect URL (for SSH / another machine):", t.dim));
-                    let prompt = format!("{} ", g.prompt);
-                    let row = v.len() as u16;
-                    let col = (display_width(&prompt) + display_width(&a.input)) as u16;
-                    v.push(Line::from(vec![Span::styled(prompt, t.accent), Span::raw(a.input.clone())]));
-                    cursor = Some((col, row));
-                    v.push(Line::from(vec![key("Enter"), Span::styled(" submit pasted URL   ", t.dim), key("Esc"), Span::styled(" cancel", t.dim)]));
-                }
-            }
+            let v = vec![
+                Line::styled(format!("connecting to '{}'...", a.name), t.dim),
+                Line::default(),
+                Line::from(vec![key("Esc"), Span::styled(" cancel", t.dim)]),
+            ];
             let _ = max_h;
-            return Some((title, v, cursor, t.accent));
+            return Some((title, v, None, t.accent));
         }
         if let Some(p) = &self.picker {
             let vis = p.visible();
@@ -1890,6 +1878,40 @@ impl App {
             return Some((title, v, cursor, t.accent));
         }
         None
+    }
+
+    /// Full-width MCP OAuth URL panel (rendered without side borders or horizontal padding so
+    /// long URLs start at column 0 and stay clean to copy-paste).
+    fn auth_panel(&self, width: usize) -> Option<(Line<'static>, Vec<Line<'static>>, Option<(u16, u16)>)> {
+        if !self.dialogs.is_empty() || !self.forms.is_empty() {
+            return None;
+        }
+        let a = self.auth.as_ref()?;
+        let url = a.url.as_deref()?;
+        let t = &self.theme;
+        let g = self.glyphs;
+        let key = |k: &str| Span::styled(format!("[{k}]"), t.accent.add_modifier(Modifier::BOLD));
+        let title = Line::from(vec![Span::styled(format!(" {} sign in to {} ", g.run, a.name), t.accent.add_modifier(Modifier::BOLD))]);
+        let mut v = vec![Line::styled(" Open this address in a browser:", t.dim)];
+        for l in wrap(url, width.max(1)) {
+            v.push(Line::styled(l, t.code));
+        }
+        v.push(Line::default());
+        v.push(Line::styled(" Or paste the redirect URL (for SSH / another machine):", t.dim));
+        let prompt = format!(" {} ", g.prompt);
+        let row = v.len() as u16;
+        let col = (display_width(&prompt) + display_width(&a.input)) as u16;
+        v.push(Line::from(vec![Span::styled(prompt, t.accent), Span::raw(a.input.clone())]));
+        v.push(Line::from(vec![
+            Span::raw(" "),
+            key("Ctrl-Y"),
+            Span::styled(" copy URL   ", t.dim),
+            key("Enter"),
+            Span::styled(" submit pasted URL   ", t.dim),
+            key("Esc"),
+            Span::styled(" cancel", t.dim),
+        ]));
+        Some((title, v, Some((col, row))))
     }
 
     /// The right-hand panel: session, context, todos, MCP servers, jobs, waiting prompts.
@@ -2241,7 +2263,18 @@ pub fn render(f: &mut Frame, app: &mut App) {
     app.side_fits = Some(fits);
     app.side_visible = app.sidebar.unwrap_or(full.width >= 110) && fits;
     let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(full);
-    let (body, status) = (rows[0], rows[1]);
+    let (mut body, status) = (rows[0], rows[1]);
+    // Render the MCP OAuth URL panel across the full terminal width (above any sidebar split)
+    // so long URLs have no side borders, sidebar characters, or horizontal padding.
+    let auth_panel = app.auth_panel(full.width as usize);
+    let auth_area = if let Some((_, ref lines, _)) = auth_panel {
+        let auth_h = (lines.len() as u16 + 2).min(body.height);
+        let split = Layout::vertical([Constraint::Min(0), Constraint::Length(auth_h)]).split(body);
+        body = split[0];
+        Some(split[1])
+    } else {
+        None
+    };
     let (area, side) = if app.side_visible {
         let c = Layout::horizontal([Constraint::Min(40), Constraint::Length(SIDEBAR_W)]).split(body);
         (c[0], Some(c[1]))
@@ -2254,13 +2287,17 @@ pub fn render(f: &mut Frame, app: &mut App) {
         f.render_widget(Paragraph::new(app.sidebar_lines(inner.width as usize)).block(block), side);
     }
     let max_modal = (area.height as usize).saturating_sub(5).max(3);
-    let modal = app.modal_lines(area.width as usize, max_modal);
+    let modal = if auth_panel.is_some() { None } else { app.modal_lines(area.width as usize, max_modal) };
     // Inside the box: two columns for the prompt marker.
     let comp_w = (area.width as usize).saturating_sub(4).max(1);
     app.comp_w = comp_w;
     let comp_lines = app.layout(comp_w);
     let visible = comp_lines.len().min(MAX_COMPOSER_LINES);
-    let bottom_h = modal.as_ref().map_or(visible as u16 + 2, |m| m.1.len() as u16 + 2).min(area.height.saturating_sub(2).max(1));
+    let bottom_h = if auth_panel.is_some() {
+        0
+    } else {
+        modal.as_ref().map_or(visible as u16 + 2, |m| m.1.len() as u16 + 2).min(area.height.saturating_sub(2).max(1))
+    };
     // Prompts waiting for delivery sit between the transcript and the composer.
     let shown_q = app.queued.len().min(3);
     let strip_h = (shown_q + (app.queued.len() > 3) as usize).min((area.height as usize).saturating_sub(6)) as u16;
@@ -2304,7 +2341,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         if let Some((col, row)) = cursor {
             f.set_cursor_position((inner.x + col.min(inner.width.saturating_sub(1)), inner.y + row));
         }
-    } else {
+    } else if auth_panel.is_none() {
         let chars: Vec<char> = app.input.chars().collect();
         let (title, border) = if app.running {
             (Line::from(vec![Span::styled(format!(" {} working ", g.run), t.accent)]), t.border)
@@ -2369,6 +2406,16 @@ pub fn render(f: &mut Frame, app: &mut App) {
             .collect();
         f.render_widget(Clear, rect);
         f.render_widget(Paragraph::new(lines).block(Block::bordered().border_set(g.border).border_style(t.border)), rect);
+    }
+    if let (Some((title, lines, cursor)), Some(auth_area)) = (auth_panel, auth_area) {
+        let block = Block::new().borders(Borders::TOP | Borders::BOTTOM).border_set(g.border).title(title).border_style(t.accent);
+        let inner = block.inner(auth_area);
+        f.render_widget(Paragraph::new(lines).block(block), auth_area);
+        if let Some((col, row)) = cursor {
+            if row < inner.height {
+                f.set_cursor_position((inner.x + col.min(inner.width.saturating_sub(1)), inner.y + row));
+            }
+        }
     }
     f.render_widget(Paragraph::new(app.status_line(status.width as usize)).style(t.bar), status);
 }
@@ -3457,6 +3504,11 @@ mod tests {
         let s = screen(&mut a, 80, 16).join("\n");
         assert!(s.contains("https://auth.example/authorize?state=S"), "{s}");
         assert!(s.contains("paste the redirect URL"), "{s}");
+        assert!(s.contains("[Ctrl-Y] copy URL"), "{s}");
+
+        // Ctrl-Y requests copying the URL without typing into the redirect input.
+        assert_eq!(a.update(ctrl('y')), Action::Copy("https://auth.example/authorize?state=S".into()));
+        assert!(a.auth.as_ref().unwrap().input.is_empty());
 
         // Empty Enter does not submit.
         press(&mut a, KeyCode::Enter);
@@ -3480,5 +3532,45 @@ mod tests {
         let count_before = a.rows.len();
         a.update(AppEvent::McpAuthDone { name: "cloud".into(), result: Err("cancelled".into()) });
         assert_eq!(a.rows.len(), count_before, "cancelled result after Esc should not append an error");
+    }
+
+    #[test]
+    fn mcp_auth_url_renders_full_width_at_col_0_without_borders_or_padding() {
+        let mut a = App::new("m", "build");
+        let (tx, _rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let url = format!("https://auth.example.com/authorize?client_id=abc&scope=read+write&state={}", "S".repeat(220));
+        a.auth = Some(McpAuth { name: "cloud".into(), url: None, input: String::new(), submit: tx, cancel });
+        // Ctrl-Y does nothing before the URL has arrived.
+        assert_eq!(a.update(ctrl('y')), Action::None);
+        a.update(AppEvent::McpAuthUrl { url: url.clone() });
+
+        // Test both narrow (80 cols) and wide (120 cols, sidebar visible) terminals.
+        for (w, h) in [(80u16, 24u16), (120u16, 24u16)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| render(f, &mut a)).unwrap();
+            let buf = term.backend().buffer();
+            let rows: Vec<String> = (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect();
+            let label_row = rows.iter().position(|r| r.contains("Open this address in a browser:")).expect("label row");
+            let mut got = String::new();
+            let mut y = label_row + 1;
+            while !rows[y].trim().is_empty() {
+                // First char on every URL row must not be a border or leading space.
+                let first = buf[(0, y as u16)].symbol();
+                assert!(first != "│" && first != "|" && first != " ", "row {y} started with {first:?}: {:?}", rows[y]);
+                let last_non_space = rows[y].trim_end();
+                assert!(!last_non_space.contains('│'), "row {y} had side/sidebar border: {:?}", rows[y]);
+                // Trailing cells after the URL chunk must not carry panel background fill.
+                let end_col = last_non_space.chars().count();
+                if end_col < w as usize {
+                    assert_eq!(buf[(end_col as u16, y as u16)].bg, Color::Reset, "row {y} col {end_col} should not be panel-padded");
+                }
+                got.push_str(last_non_space);
+                y += 1;
+            }
+            assert_eq!(got, url, "width {w}: concatenated URL rows must match original URL");
+            let expected_rows = url.len().div_ceil(w as usize);
+            assert_eq!(y - (label_row + 1), expected_rows, "width {w}: URL should use full terminal width");
+        }
     }
 }

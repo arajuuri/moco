@@ -425,6 +425,9 @@ pub fn run(mut host: Host) -> std::io::Result<()> {
                         Action::None => {}
                         Action::Quit => quit = true,
                         Action::Interrupt => cancel.store(true, Ordering::Relaxed),
+                        Action::Copy(text) => {
+                            app.hint = Some(copy_to_clipboard(&text, terminal.backend_mut()).into());
+                        }
                         Action::Poke => {
                             let pending = engine.store().pending_inbox(&sid).unwrap_or(0);
                             if pending > 0 {
@@ -736,6 +739,49 @@ fn load_session_view(st: &moco_core::store::Store, app: &mut App, sid: &str) {
     app.scroll = 0;
 }
 
+/// Encode an OSC 52 clipboard escape sequence for `text` (wrapped in tmux passthrough when `tmux` is true).
+fn osc52(text: &str, tmux: bool) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+    if tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{b64}\x07")
+    }
+}
+
+/// Pipe `text` into a clipboard command; returns true if it exited cleanly.
+fn pipe_clipboard(cmd: &str, args: &[&str], text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+/// Copy `text` with the platform clipboard command when available and emit OSC 52 for SSH / remote terminals.
+fn copy_to_clipboard(text: &str, out: &mut impl std::io::Write) -> &'static str {
+    let seq = osc52(text, std::env::var_os("TMUX").is_some());
+    let osc_ok = out.write_all(seq.as_bytes()).and_then(|()| out.flush()).is_ok();
+    let native_ok = if cfg!(target_os = "macos") {
+        pipe_clipboard("pbcopy", &[], text)
+    } else {
+        (std::env::var_os("WAYLAND_DISPLAY").is_some() && pipe_clipboard("wl-copy", &[], text))
+            || (std::env::var_os("DISPLAY").is_some() && (pipe_clipboard("xclip", &["-selection", "clipboard"], text) || pipe_clipboard("xsel", &["--clipboard", "--input"], text)))
+    };
+    if native_ok {
+        "copied URL to clipboard"
+    } else if osc_ok {
+        "sent URL to terminal clipboard (OSC 52)"
+    } else {
+        "could not copy URL"
+    }
+}
+
 /// The text of a caught panic payload.
 fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown panic".into())
@@ -764,6 +810,12 @@ mod tests {
         // Switching to a session that has no list must not keep the previous one.
         load_session_view(&st, &mut app, &without.id);
         assert!(app.todos.is_empty());
+    }
+
+    #[test]
+    fn osc52_encodes_url_with_and_without_tmux_passthrough() {
+        assert_eq!(osc52("https://a.test/?x=1", false), "\x1b]52;c;aHR0cHM6Ly9hLnRlc3QvP3g9MQ==\x07");
+        assert_eq!(osc52("https://a.test/?x=1", true), "\x1bPtmux;\x1b\x1b]52;c;aHR0cHM6Ly9hLnRlc3QvP3g9MQ==\x07\x1b\\");
     }
 
     #[test]
