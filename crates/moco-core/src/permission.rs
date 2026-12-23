@@ -140,11 +140,38 @@ pub fn default_rules() -> Vec<Rule> {
 }
 
 /// Shell commands the careful preset runs without asking. Their options that run programs or write files
-/// (`git log --output=`, `rg --pre`, `cargo --config`...) make a command opaque (`shellparse`), the files they read
-/// get the external-directory check, and reading `.env` asks, so each of these only reads or builds (issue archive#117).
-/// Building and testing still run the project's own code (`build.rs`, tests); the sandbox is what contains that.
+/// (`git log --output=`, `rg --pre`, `cargo --config`, `sort -o`, `uniq in out`, `arch <cmd>`, `tar -tf --to-command=`...)
+/// make a command opaque (`shellparse`), the files they read get the external-directory check, and reading `.env` asks,
+/// so each of these only reads or builds (issues archive#117, #75). Building and testing still run the project's own code
+/// (`build.rs`, tests); the sandbox is what contains that.
 pub const CAREFUL_SHELL_ALLOW: &[&str] = &[
-    "ls", "cat", "head", "tail", "wc", "rg", "grep", "git status", "git diff", "git log", "git show", "cargo check", "cargo test", "cargo build",
+    // Existing read-only, search and build commands.
+    "ls", "cat", "head", "tail", "wc", "rg", "grep",
+    "git status", "git diff", "git log", "git show",
+    "cargo check", "cargo test", "cargo build",
+    // Text & stream utilities.
+    "cut", "tr", "uniq", "comm", "diff", "col", "nl", "fmt", "fold", "rev", "paste", "join", "echo", "printf",
+    // File metadata & paths.
+    "stat", "file", "du", "df", "readlink", "realpath", "basename", "dirname", "pwd", "which", "whereis", "command -v",
+    // macOS system & binary inspection.
+    "sw_vers", "uname", "arch", "id", "whoami", "hostname", "date", "ps", "ioreg", "kextstat", "system_profiler",
+    "vm_stat", "lsof", "otool", "nm", "strings", "dwarfdump", "llvm-nm", "llvm-objdump", "mdls",
+    // Git read-only subcommands.
+    "git rev-parse", "git ls-files", "git ls-tree", "git blame", "git grep", "git describe", "git diff-tree",
+    // Read-only subcommand/flag prefixes (bare commands write, modify or execute).
+    "unzip -l", "unzip -Z1",
+    "tar -tf", "tar -tvf",
+    "defaults read",
+    "plutil -p", "plutil -lint",
+    "launchctl list", "launchctl print",
+    "diskutil list", "diskutil info",
+    "pmset -g",
+    "nvram -p",
+    "codesign -dv",
+    "xattr -l", "xattr -p",
+    "git branch --list", "git tag -l",
+    "sed -n",
+    "sort",
 ];
 
 /// Paths in the project that the careful preset asks before the edit tools change: files that git, moco and other
@@ -328,6 +355,158 @@ mod tests {
             assert_eq!(evaluate("edit", p, &careful), Allow, "{p}");
         }
         assert_eq!(evaluate("edit", ".git/config", &mode_rules(PermissionMode::Auto)), Allow, "only the preset asks");
+    }
+
+    #[test]
+    fn careful_preset_allows_expanded_readonly_commands_and_blocks_unsafe_variants() {
+        // Issue #75.
+        let careful: Vec<Rule> = mode_rules(PermissionMode::Auto).into_iter().chain(preset_rules("careful").unwrap()).collect();
+        let shell = |c: &str| {
+            let p = crate::tools::shellparse::parse(c);
+            let r: Vec<String> = p.commands.iter().map(|c| c.text.clone()).collect();
+            (if p.opaque { Ask } else { decide("shell", &r, &careful, &[]) }, p.opaque)
+        };
+        // Every newly added entry in CAREFUL_SHELL_ALLOW is allowed in its read-only form.
+        for c in [
+            // Text & stream utilities
+            "cut -d: -f1 Cargo.toml", "tr 'a-z' 'A-Z'", "uniq -c names.txt", "comm -12 a.txt b.txt",
+            "diff -u a.txt b.txt", "col -b", "nl Cargo.toml", "fmt -w 80 README.md", "fold -s -w 80 README.md",
+            "rev README.md", "paste a.txt b.txt", "join a.txt b.txt", "echo hello", "printf '%s\\n' hello",
+            // File metadata & paths
+            "stat Cargo.toml", "file target/debug/moco", "du -sh target", "df -h .", "readlink Cargo.toml",
+            "realpath Cargo.toml", "basename src/main.rs", "dirname src/main.rs", "pwd", "which cargo",
+            "whereis cargo", "command -v git",
+            // macOS system & binary inspection
+            "sw_vers", "uname -a", "arch", "id", "whoami", "hostname -s", "date -u +%Y-%m-%d",
+            "ps aux", "ioreg -l", "kextstat", "system_profiler SPHardwareDataType", "vm_stat",
+            "lsof -i :8080", "otool -L target/release/moco", "nm -u target/release/moco",
+            "strings target/release/moco", "dwarfdump --uuid target/release/moco",
+            "llvm-nm target/release/moco", "llvm-objdump -h target/release/moco", "mdls Cargo.toml",
+            // Git read-only subcommands
+            "git rev-parse HEAD", "git ls-files", "git ls-tree HEAD", "git blame src/lib.rs",
+            "git grep -n TODO", "git describe --tags", "git diff-tree --no-commit-id --name-only -r HEAD",
+            // Read-only subcommand/flag prefixes
+            "unzip -l dist.zip", "unzip -Z1 dist.zip",
+            "tar -tf dist.tar.gz", "tar -tvf dist.tar.gz",
+            "defaults read com.apple.finder",
+            "plutil -p Info.plist", "plutil -lint Info.plist",
+            "launchctl list", "launchctl print system",
+            "diskutil list", "diskutil info disk0",
+            "pmset -g", "pmset -g batt",
+            "nvram -p", "nvram -p -x",
+            "codesign -dv target/release/moco",
+            "xattr -l Cargo.toml", "xattr -p com.apple.quarantine Cargo.toml",
+            "git branch --list", "git branch --list -a", "git tag -l", "git tag -l 'v*'",
+            "sed -n '1,40p' src/lib.rs",
+            "sort names.txt", "sort -t / -k 2 names.txt",
+        ] {
+            assert_eq!(shell(c), (Allow, false), "{c}");
+        }
+
+        // Unsafe flags on newly allowed commands mark them opaque and ask (never silently allowed or classified).
+        for c in [
+            "uniq in.txt out.txt",
+            "printf -v PATH '%s' /tmp/evil",
+            "file -C",
+            "file --compile",
+            "arch -x86_64 sh -c id",
+            "hostname evil",
+            "hostname -F /etc/hostname",
+            "date -s '2020-01-01'",
+            "date --set='2020-01-01'",
+            "date 01010000",
+            "date -f .env",
+            "dwarfdump -o /tmp/out target/release/moco",
+            "dwarfdump --out-file=/tmp/out target/release/moco",
+            "mdls -plist /tmp/out.plist Cargo.toml",
+            "tar -tf dist.tar --use-compress-program=sh",
+            "tar -tf dist.tar -I sh",
+            "tar -tf dist.tar --to-command=sh",
+            "tar -tf dist.tar -x",
+            "tar -tf dist.tar --extract",
+            "tar -tf dist.tar -C /tmp",
+            "unzip -l -d /tmp dist.zip",
+            "unzip -l -o dist.zip",
+            "plutil -p -convert xml1 Info.plist",
+            "plutil -lint -o /tmp/out.plist Info.plist",
+            "pmset -g -a sleep 0",
+            "pmset -g sleepnow",
+            "nvram -p -d boot-args",
+            "nvram -p -c",
+            "nvram -p boot-args=-v",
+            "codesign -dv -s - target/release/moco",
+            "codesign -dv --extract-certificates target/release/moco",
+            "codesign -dv --entitlements /tmp/out.plist target/release/moco",
+            "xattr -l -w com.foo bar Cargo.toml",
+            "xattr -l -d com.apple.quarantine Cargo.toml",
+            "xattr -p -c Cargo.toml",
+            "git branch --list -D main",
+            "git branch --list -m old new",
+            "git tag -l -d v1.0",
+            "git tag -l -a v1.0 -m hi",
+            "git grep --no-index SECRET /etc",
+            "git grep --untracked SECRET",
+            "git blame --contents=/etc/passwd src/lib.rs",
+            "sed -n '1w /tmp/out' Cargo.toml",
+            "sed -n '1r /etc/passwd' Cargo.toml",
+            "sed -n '1e id' Cargo.toml",
+            "sed -n -i '1p' Cargo.toml",
+            "sed -n --sandbox --in-place=.bak '1p' Cargo.toml",
+            "sort -o /tmp/out names.txt",
+            "sort --files0-from=.env",
+            // `.env` reads through newly allowed file-reading commands are opaque.
+            "cut -d= -f1 .env",
+            "diff a.txt .env",
+            "strings .env",
+            "stat .env",
+            "file .env",
+            "du .env",
+            "otool -L .env",
+            "nm .env",
+            "sed -n '1,20p' .env",
+            "sort .env",
+            "uniq .env",
+            "tar -tf .env",
+            "unzip -l .env",
+            "plutil -p .env",
+            "xattr -l .env",
+            "codesign -dv .env",
+            "defaults read .env",
+        ] {
+            assert_eq!(shell(c), (Ask, true), "{c}");
+        }
+
+        // Commands intentionally kept OUT of CAREFUL_SHELL_ALLOW, plus bare/unsafe forms of prefix-only commands.
+        for c in [
+            "xcrun --show-sdk-path",
+            "find . -name '*.rs'",
+            "awk '{print $1}' f",
+            "xargs echo",
+            "sh -c 'echo hi'",
+            "osascript -e 'beep'",
+            "python3 script.py",
+            "node index.js",
+            "ruby script.rb",
+            "perl script.pl",
+            "php index.php",
+            "unzip dist.zip",
+            "tar -xf dist.tar",
+            "defaults write com.apple.finder AppleShowAllFiles -bool true",
+            "plutil -convert xml1 Info.plist",
+            "launchctl load foo.plist",
+            "diskutil eraseDisk JHFS+ X disk2",
+            "pmset -a displaysleep 10",
+            "nvram -d boot-args",
+            "codesign -s - target/release/moco",
+            "xattr -w com.foo bar Cargo.toml",
+            "git branch -D feature",
+            "git tag -d v1.0",
+            "sed 's/a/b/' Cargo.toml",
+            "command rm x",
+            "command -p rm x",
+        ] {
+            assert_eq!(shell(c).0, Ask, "{c}");
+        }
     }
 
     #[test]

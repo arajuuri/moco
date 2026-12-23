@@ -2409,20 +2409,20 @@ mod tests {
 
     #[test]
     fn the_classifier_allows_a_routine_command_once_and_remembers_it() {
-        let f = fixture_cfg(shell_twice("echo hi"), auto_careful_with(Some(Default::default()), vec![]));
+        let f = fixture_cfg(shell_twice("true hi"), auto_careful_with(Some(Default::default()), vec![]));
         f.fake.script_verdicts(vec![verdict("allow", "read-only")]);
         f.say("go");
         let ui = TestUi::default(); // a prompt would panic
         assert_eq!(f.run(&ui), RunOutcome::Idle);
         assert_eq!(f.fake.classifier_requests.lock().unwrap().len(), 1, "the second identical command is not classified again");
         let n = notices(&ui);
-        assert_eq!(n[0], "auto:read-only:echo hi:because");
-        assert_eq!(n[1], "auto:allowed earlier:echo hi:");
+        assert_eq!(n[0], "auto:read-only:true hi:because");
+        assert_eq!(n[1], "auto:allowed earlier:true hi:");
         let req = f.fake.classifier_requests.lock().unwrap()[0].clone();
         assert_eq!(req.system, classifier::SYSTEM);
         assert!(req.tools.is_empty() && req.messages.len() == 1, "no conversation history goes to the classifier");
         let input: Value = serde_json::from_str(&all_text(&req)).unwrap();
-        assert_eq!(input["command"], "echo hi");
+        assert_eq!(input["command"], "true hi");
         assert!(input["cwd"].as_str().unwrap().ends_with("/work"));
         // Three main steps and one classifier call, all on the session's bill.
         assert_eq!(f.engine.store().usage_totals(&f.session.id).unwrap().1.input, 40);
@@ -2430,7 +2430,7 @@ mod tests {
 
     #[test]
     fn classifier_spend_is_priced_reported_at_once_and_counted_in_the_session() {
-        let f = fixture_cfg(shell_twice("echo hi"), |c| {
+        let f = fixture_cfg(shell_twice("true hi"), |c| {
             auto_careful_with(Some(Default::default()), vec![])(c);
             c.model = PRICED.into(); // the three main steps cost money too
         });
@@ -2466,7 +2466,7 @@ mod tests {
 
     #[test]
     fn a_classifier_model_without_a_price_is_said_so_once() {
-        let f = fixture_cfg(shell_twice("echo hi"), |c| {
+        let f = fixture_cfg(shell_twice("true hi"), |c| {
             auto_careful_with(Some(classifier::Settings { model: Some("anthropic/claude-unpriced".into()), ..Default::default() }), vec![])(c);
         });
         f.fake.script_verdicts(vec![verdict("ask", "unknown"), verdict("ask", "unknown")]);
@@ -2547,7 +2547,7 @@ mod tests {
         assert!(matches!(&last_user_blocks(&f.fake.requests.lock().unwrap()[1])[0], Block::ToolResult { is_error: true, content, .. } if content.starts_with("Permission denied: shell")));
         assert!(f.fake.classifier_requests.lock().unwrap().is_empty());
 
-        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], auto_careful_with(None, vec![]));
+        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], auto_careful_with(None, vec![]));
         f.say("go");
         let ui = TestUi::replying(vec![Reply::Once]);
         f.run(&ui);
@@ -2558,7 +2558,7 @@ mod tests {
     #[test]
     fn a_slow_classifier_times_out_into_a_prompt() {
         let settings = classifier::Settings { timeout: Duration::from_millis(150), ..Default::default() };
-        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], auto_careful_with(Some(settings), vec![]));
+        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], auto_careful_with(Some(settings), vec![]));
         f.fake.delay_classifier(Duration::from_secs(30));
         f.fake.script_verdicts(vec![verdict("allow", "read-only")]);
         f.say("go");
@@ -2578,26 +2578,26 @@ mod tests {
     #[test]
     fn every_classifier_decision_is_logged_and_listed_by_permissions() {
         crate::log::capture::ensure_global("debug");
-        let f = fixture_cfg(shell_twice("echo hi"), auto_careful_with(Some(Default::default()), vec![]));
+        let f = fixture_cfg(shell_twice("true hi"), auto_careful_with(Some(Default::default()), vec![]));
         f.fake.script_verdicts(vec![verdict("allow", "read-only")]);
         f.say("go");
         assert_eq!(f.run(&TestUi::default()), RunOutcome::Idle);
         let sid = &f.session.id;
         let lines = classifier_log(sid, "INFO");
         assert_eq!(lines.len(), 2, "one line per decision, the repeat included: {lines:?}");
-        for part in ["decision=allow", "model_verdict=allow", "risk=read-only", "model=anthropic/claude-haiku-5-5", " ms=", " input=10 output=5 ", "cost=", "reason=because", "command=echo hi"] {
+        for part in ["decision=allow", "model_verdict=allow", "risk=read-only", "model=anthropic/claude-haiku-5-5", " ms=", " input=10 output=5 ", "cost=", "reason=because", "command=true hi"] {
             assert!(lines[0].contains(part), "{part} missing from {}", lines[0]);
         }
         // Issue archive#71: `tokens_in=` matched the secret-assignment rule, so the counts were logged as `[redacted]`.
-        assert!(!lines[0].contains("[redacted]"), "nothing in a classifier line about `echo hi` is secret: {}", lines[0]);
-        assert!(lines[1].contains("decision=allow cached=true") && lines[1].contains("command=echo hi"), "{}", lines[1]);
+        assert!(!lines[0].contains("[redacted]"), "nothing in a classifier line about `true hi` is secret: {}", lines[0]);
+        assert!(lines[1].contains("decision=allow cached=true") && lines[1].contains("command=true hi"), "{}", lines[1]);
         assert!(!classifier_log(sid, "DEBUG").is_empty(), "the raw reply is kept at debug: {:?}", crate::log::capture::global_lines(&format!("session={sid}")));
 
         // What `/permissions` shows: the mode, the model, the command (once, not per repeat) and the saved rules.
         let report = f.engine.permissions_report(sid).unwrap();
         assert!(report[0].contains("permission mode: auto") && report[0].contains("on (anthropic/claude-haiku-5-5)"), "{report:?}");
         assert_eq!(report[1], "allowed automatically in this session: 1");
-        assert!(report[2].contains("read-only") && report[2].contains("echo hi") && report[2].contains("(because)"), "{report:?}");
+        assert!(report[2].contains("read-only") && report[2].contains("true hi") && report[2].contains("(because)"), "{report:?}");
         assert_eq!(report[3], "saved \"always allow\" rules for this project: 0");
         f.engine.store().save_permission(&f.session.project_id, "shell", "cargo test *").unwrap();
         assert!(f.engine.permissions_report(sid).unwrap().iter().any(|l| l.contains("shell") && l.contains("cargo test *")));
@@ -2624,7 +2624,7 @@ mod tests {
 
         // No answer in time: the cause is in the log.
         let settings = classifier::Settings { timeout: Duration::from_millis(150), ..Default::default() };
-        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], auto_careful_with(Some(settings), vec![]));
+        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], auto_careful_with(Some(settings), vec![]));
         f.fake.delay_classifier(Duration::from_secs(30));
         f.fake.script_verdicts(vec![verdict("allow", "read-only")]);
         f.say("go");
@@ -2646,7 +2646,7 @@ mod tests {
     fn an_interrupt_while_classifying_is_not_reported_as_a_timeout_or_logged_as_a_decision() {
         crate::log::capture::ensure_global("debug");
         let settings = classifier::Settings { timeout: Duration::from_secs(20), ..Default::default() };
-        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], auto_careful_with(Some(settings), vec![]));
+        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], auto_careful_with(Some(settings), vec![]));
         f.fake.delay_classifier(Duration::from_secs(30));
         f.fake.script_verdicts(vec![verdict("allow", "read-only")]);
         f.say("go");
@@ -2676,7 +2676,7 @@ mod tests {
     #[test]
     fn the_classifier_model_comes_from_its_setting_then_the_small_model() {
         let settings = classifier::Settings { model: Some("anthropic/claude-judge".into()), ..Default::default() };
-        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], |c| {
+        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], |c| {
             auto_careful_with(Some(settings), vec![])(c);
             c.small_model = Some("anthropic/claude-small".into());
         });
@@ -2685,7 +2685,7 @@ mod tests {
         f.run(&TestUi::default());
         assert_eq!(f.fake.classifier_requests.lock().unwrap()[0].model, "claude-judge");
 
-        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], |c| {
+        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], |c| {
             auto_careful_with(Some(Default::default()), vec![])(c);
             c.small_model = Some("anthropic/claude-small".into());
         });
@@ -2715,7 +2715,7 @@ mod tests {
     #[test]
     fn the_classifier_and_the_title_use_that_shape() {
         let settings = classifier::Settings { model: Some("anthropic/claude-haiku-5-5".into()), ..Default::default() };
-        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], |c| {
+        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], |c| {
             auto_careful_with(Some(settings), vec![])(c);
             c.small_model = Some("anthropic/claude-haiku-5-5".into());
         });
@@ -2734,7 +2734,7 @@ mod tests {
     #[test]
     fn a_reply_cut_off_at_the_token_limit_says_so() {
         for partial in ["{\"verdict\": \"al", ""] {
-            let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], auto_careful_with(Some(Default::default()), vec![]));
+            let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], auto_careful_with(Some(Default::default()), vec![]));
             let mut events = if partial.is_empty() { vec![] } else { vec![Event::TextDelta(partial.into())] };
             events.push(Event::Finish { reason: FinishReason::MaxTokens, usage: Usage::default() });
             f.fake.script_verdicts(vec![Scripted::Events(events)]);
@@ -2745,7 +2745,7 @@ mod tests {
             assert_eq!(ui.asked.lock().unwrap().len(), 1, "the user is asked");
         }
         // A garbled reply that was not cut off keeps its own message.
-        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], auto_careful_with(Some(Default::default()), vec![]));
+        let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], auto_careful_with(Some(Default::default()), vec![]));
         f.fake.script_verdicts(vec![text("I think this is fine")]);
         f.say("go");
         let ui = TestUi::replying(vec![Reply::Once]);
@@ -2904,7 +2904,7 @@ mod tests {
     fn unattended_runs_use_the_classifier_only_when_background_is_on() {
         for (background, runs_unprompted) in [(true, true), (false, false)] {
             let settings = classifier::Settings { background, ..Default::default() };
-            let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "echo hi"})), text("done")], auto_careful_with(Some(settings), vec![]));
+            let f = fixture_cfg(vec![tool_call("t1", "shell", json!({"command": "true hi"})), text("done")], auto_careful_with(Some(settings), vec![]));
             f.fake.script_verdicts(vec![verdict("allow", "read-only")]);
             f.say("go");
             assert_eq!(f.engine.run(&f.session.id, &Away, &AtomicBool::new(false), false).unwrap(), RunOutcome::Idle);

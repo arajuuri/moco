@@ -332,6 +332,28 @@ fn dirs_of(words: &[String]) -> Vec<String> {
     }
 }
 
+/// `command -v`/`-V` prints a lookup description and does not execute its operand, so `expand` must not unwrap it into
+/// a second command resource. Unknown options return `false` so `wrapper_end` marks them opaque.
+fn command_is_lookup(rest: &[String]) -> bool {
+    let mut lookup = false;
+    for w in rest {
+        if w == "--" {
+            break;
+        }
+        let Some(letters) = w.strip_prefix('-').filter(|l| !l.is_empty() && !l.starts_with('-')) else {
+            break;
+        };
+        for c in letters.chars() {
+            match c {
+                'p' => {}
+                'v' | 'V' => lookup = true,
+                _ => return false,
+            }
+        }
+    }
+    lookup
+}
+
 /// How deep `sh -c`, `eval` and `find -exec` are followed before the command is opaque.
 const MAX_DEPTH: usize = 4;
 
@@ -368,6 +390,9 @@ fn expand(pairs: &[(String, String)], depth: usize, opaque: &mut bool, nested: &
         if matches!(name, "function" | "select" | "coproc") {
             *opaque = true;
             return None;
+        }
+        if name == "command" && command_is_lookup(&vals[i + 1..]) {
+            break;
         }
         if !is_wrapper(name) {
             break;
@@ -535,7 +560,7 @@ fn is_in_place_writer(words: &[String]) -> bool {
         return false;
     }
     words.iter().skip(1).any(|w| {
-        w == "--in-place" || w == "-i" || w == "-pi" || w == "-ip" || w.starts_with("-i") || w.starts_with("-pi") || w.starts_with("-ip")
+        w == "--in-place" || w.starts_with("--in-place=") || w == "-i" || w == "-pi" || w == "-ip" || w.starts_with("-i") || w.starts_with("-pi") || w.starts_with("-ip")
     })
 }
 
@@ -580,7 +605,22 @@ fn runs_or_writes_through_options(words: &[String]) -> bool {
         "rg" => opts.iter().any(|w| matches!(w.split_once('=').map_or(w.as_str(), |(k, _)| k), "--pre" | "--pre-glob" | "--hostname-bin")),
         // clap does not take abbreviations.
         "cargo" => opts.iter().any(|w| w == "--config" || w.starts_with("--config=")),
-        "sort" | "gsort" => any("--output", 3) || any("--compress-program", 4) || opts.iter().any(|w| short_has(w, "o", "ktST")),
+        "sort" | "gsort" => any("--output", 3) || any("--compress-program", 4) || any("--files0-from", 5) || opts.iter().any(|w| short_has(w, "o", "ktST")),
+        "uniq" => uniq_writes_output(args),
+        "printf" => opts.iter().any(|w| short_has(w, "v", "")),
+        "file" => any("--compile", 4) || opts.iter().any(|w| short_has(w, "C", "eFfmP")),
+        "arch" => !args.is_empty() && !args.iter().all(|w| matches!(w.as_str(), "-h" | "--help" | "--version")),
+        "hostname" => hostname_sets(args),
+        "date" => date_sets_or_reads_file(args),
+        "dwarfdump" | "llvm-dwarfdump" => opts.iter().any(|w| w == "-o" || w.starts_with("-o=") || w == "-out-file" || w.starts_with("-out-file=") || long_opt(w, "--out-file", 5)),
+        "mdls" => mdls_writes(args),
+        "tar" | "gtar" | "bsdtar" => tar_runs_or_writes(args),
+        "unzip" => unzip_writes_when_listing(args),
+        "plutil" => plutil_writes_when_inspecting(args),
+        "codesign" => codesign_writes_or_signs(args),
+        "pmset" => pmset_modifies_when_getting(args),
+        "nvram" => nvram_modifies_when_printing(args),
+        "xattr" => xattr_modifies_when_reading(args),
         "sed" | "gsed" => sed_runs_or_writes(args),
         "awk" | "gawk" | "mawk" | "nawk" => awk_runs_or_writes(args),
         "find" | "gfind" => args.iter().any(|w| matches!(w.as_str(), "-fprint" | "-fprint0" | "-fprintf" | "-fls")),
@@ -606,10 +646,280 @@ fn git_runs_or_writes(args: &[String]) -> bool {
         || any("--upload-pack", 4)
         || any("--receive-pack", 4)
         || opts.iter().any(|w| w == "--exec" || w.starts_with("--exec="))
-        || (sub == "grep" && (any("--open-files-in-pager", 4) || opts.iter().any(|w| short_has(w, "O", "efABCm"))))
+        || (sub == "grep" && (any("--open-files-in-pager", 4) || any("--no-index", 5) || any("--untracked", 5) || any("--file", 4) || opts.iter().any(|w| short_has(w, "Of", "eABCm"))))
+        || (sub == "blame" && any("--contents", 5))
+        || (sub == "branch"
+            && opts.iter().any(|w| w == "--list" || w == "-l")
+            && opts.iter().any(|w| {
+                short_has(w, "dDmMcCfu", "")
+                    || long_opt(w, "--delete", 4)
+                    || long_opt(w, "--move", 4)
+                    || long_opt(w, "--copy", 4)
+                    || long_opt(w, "--force", 4)
+                    || long_opt(w, "--set-upstream-to", 5)
+                    || long_opt(w, "--unset-upstream", 5)
+                    || long_opt(w, "--edit-description", 5)
+                    || long_opt(w, "--create-reflog", 5)
+            }))
+        || (sub == "tag"
+            && opts.iter().any(|w| w == "-l" || w == "--list" || short_has(w, "l", "mFnu"))
+            && opts.iter().any(|w| {
+                short_has(w, "dasufmF", "")
+                    || long_opt(w, "--delete", 4)
+                    || long_opt(w, "--annotate", 4)
+                    || long_opt(w, "--sign", 4)
+                    || long_opt(w, "--local-user", 4)
+                    || long_opt(w, "--force", 4)
+                    || long_opt(w, "--message", 4)
+                    || long_opt(w, "--file", 4)
+                    || long_opt(w, "--create-reflog", 5)
+            }))
         || (sub == "rebase" && opts.iter().any(|w| short_has(w, "x", "sXCS")))
         || (sub == "archive" && opts.iter().any(|w| short_has(w, "o", "")))
         || (sub == "config" && git_config_writes(rest))
+}
+
+/// `uniq [opts] [input [output]]`: a second positional operand overwrites that file.
+fn uniq_writes_output(args: &[String]) -> bool {
+    let mut i = 0;
+    let mut operands = false;
+    let mut positional = vec![];
+    while let Some(w) = args.get(i) {
+        i += 1;
+        if !operands && w == "--" {
+            operands = true;
+            continue;
+        }
+        if !operands && w.starts_with('-') && w != "-" {
+            if w.starts_with("--") {
+                if !w.contains('=') && (long_opt(w, "--skip-fields", 6) || long_opt(w, "--skip-chars", 6) || long_opt(w, "--check-chars", 6)) {
+                    i += 1;
+                }
+            } else if let Some(cluster) = w.strip_prefix('-') {
+                for (k, c) in cluster.char_indices() {
+                    if matches!(c, 'f' | 's' | 'w') {
+                        if k + c.len_utf8() == cluster.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        positional.push(w.as_str());
+    }
+    positional.get(1).is_some_and(|out| *out != "-")
+}
+
+/// `hostname` with a positional argument or `-F`/`--file`/`-b`/`--boot` sets the system hostname.
+fn hostname_sets(args: &[String]) -> bool {
+    let opts = options_part(args);
+    if opts.iter().any(|w| short_has(w, "Fb", "") || long_opt(w, "--file", 4) || long_opt(w, "--boot", 4)) {
+        return true;
+    }
+    let mut operands = false;
+    for w in args {
+        if !operands && w == "--" {
+            operands = true;
+            continue;
+        }
+        if !operands && w.starts_with('-') {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// `date` options that set the system clock (`-s`/`--set`, or a BSD positional timestamp without `-j`) or read dates
+/// from a file (`-f`/`--file`, except macOS `date -j -f fmt val` which parses without setting).
+fn date_sets_or_reads_file(args: &[String]) -> bool {
+    let opts = options_part(args);
+    if opts.iter().any(|w| long_opt(w, "--set", 4) || long_opt(w, "--file", 4) || short_has(w, "s", "dfrv")) {
+        return true;
+    }
+    let has_j = opts.iter().any(|w| short_has(w, "j", "dfrv"));
+    let mut i = 0;
+    let mut operands = false;
+    while let Some(w) = args.get(i) {
+        i += 1;
+        if !operands && w == "--" {
+            operands = true;
+            continue;
+        }
+        if !operands && w.starts_with('-') && w != "-" {
+            if w.starts_with("--") {
+                if !w.contains('=') && (long_opt(w, "--date", 4) || long_opt(w, "--reference", 4) || long_opt(w, "--rfc-3339", 6)) {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(cluster) = w.strip_prefix('-') {
+                for (k, c) in cluster.char_indices() {
+                    let rest = &cluster[k + c.len_utf8()..];
+                    match c {
+                        'f' => {
+                            if !has_j {
+                                return true;
+                            }
+                            i += usize::from(rest.is_empty());
+                            break;
+                        }
+                        'd' | 'r' | 'v' => {
+                            i += usize::from(rest.is_empty());
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+        if !w.starts_with('+') && !has_j {
+            return true;
+        }
+    }
+    false
+}
+
+/// `mdls -plist FILE` writes XML output to `FILE` unless `FILE` is `-` (stdout).
+fn mdls_writes(args: &[String]) -> bool {
+    let opts = options_part(args);
+    let mut i = 0;
+    while let Some(w) = opts.get(i) {
+        i += 1;
+        if w == "-plist" {
+            if opts.get(i).map(String::as_str) != Some("-") {
+                return true;
+            }
+            i += 1;
+        } else if let Some(val) = w.strip_prefix("-plist=") {
+            if val != "-" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `tar` options that execute programs (`--use-compress-program`, `--to-command`, `--rsh-command`, `--checkpoint-action`,
+/// `-I`, `-F`...) or, when paired with `-tf`/`-tvf`, switch into extracting/writing/changing directories.
+fn tar_runs_or_writes(args: &[String]) -> bool {
+    let opts = options_part(args);
+    let any = |slice: &[String], full: &str, min: usize| slice.iter().any(|w| long_opt(w, full, min));
+    let has_exec = |slice: &[String]| {
+        any(slice, "--use-compress-program", 6)
+            || any(slice, "--to-command", 5)
+            || any(slice, "--rsh-command", 5)
+            || any(slice, "--checkpoint-action", 12)
+            || any(slice, "--rmt-command", 5)
+            || any(slice, "--info-script", 5)
+            || any(slice, "--new-volume-script", 5)
+            || any(slice, "--preprocessor", 6)
+            || any(slice, "--index-file", 6)
+            || slice.iter().any(|w| short_has(w, "IF", "f"))
+    };
+    if has_exec(opts) {
+        return true;
+    }
+    if matches!(args.first().map(String::as_str), Some("-tf" | "-tvf")) {
+        let rest = &opts[1.min(opts.len())..];
+        return any(rest, "--create", 4)
+            || any(rest, "--extract", 4)
+            || any(rest, "--get", 4)
+            || any(rest, "--append", 4)
+            || any(rest, "--update", 4)
+            || any(rest, "--catenate", 5)
+            || any(rest, "--concatenate", 5)
+            || any(rest, "--delete", 4)
+            || any(rest, "--directory", 5)
+            || any(rest, "--files-from", 5)
+            || rest.iter().any(|w| short_has(w, "cxruACOT", ""));
+    }
+    false
+}
+
+/// `unzip -l`/`-Z1` with extraction or overwrite flags.
+fn unzip_writes_when_listing(args: &[String]) -> bool {
+    if !matches!(args.first().map(String::as_str), Some("-l" | "-Z1")) {
+        return false;
+    }
+    let opts = options_part(args);
+    opts[1..].iter().any(|w| short_has(w, "dofujnXK", ""))
+}
+
+/// `plutil -p`/`-lint` with any flag outside the read-only inspection set (`-p`, `-lint`, `-s`).
+fn plutil_writes_when_inspecting(args: &[String]) -> bool {
+    let opts = options_part(args);
+    if !opts.iter().any(|w| matches!(w.as_str(), "-p" | "-lint")) {
+        return false;
+    }
+    opts.iter().any(|w| w.starts_with('-') && !matches!(w.as_str(), "-p" | "-lint" | "-s"))
+}
+
+/// `codesign` options that sign, modify, extract certificates to disk, or write entitlements to a file.
+fn codesign_writes_or_signs(args: &[String]) -> bool {
+    let opts = options_part(args);
+    let mut i = 0;
+    while let Some(w) = opts.get(i) {
+        i += 1;
+        if short_has(w, "sf", "")
+            || long_opt(w, "--sign", 4)
+            || long_opt(w, "--remove-signature", 5)
+            || long_opt(w, "--extract-certificates", 5)
+            || long_opt(w, "--force", 4)
+        {
+            return true;
+        }
+        if long_opt(w, "--entitlements", 5) {
+            let val = match w.split_once('=') {
+                Some((_, v)) => Some(v),
+                None => {
+                    let v = opts.get(i).map(String::as_str);
+                    i += 1;
+                    v
+                }
+            };
+            if !matches!(val, Some("-" | ":-")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `pmset -g` with extra flags or modifying subcommands.
+fn pmset_modifies_when_getting(args: &[String]) -> bool {
+    if args.first().map(String::as_str) != Some("-g") {
+        return false;
+    }
+    if args.len() > 2 {
+        return true;
+    }
+    args.get(1).is_some_and(|w| {
+        w.starts_with('-')
+            || matches!(w.as_str(), "sleepnow" | "schedule" | "repeat" | "relative" | "touch" | "noidle" | "boot" | "restoredefaults")
+    })
+}
+
+/// `nvram -p` with write/delete flags (`-d`, `-c`, `-f`, unknown flags) or `key=value` assignments.
+fn nvram_modifies_when_printing(args: &[String]) -> bool {
+    let opts = options_part(args);
+    if !opts.iter().any(|w| short_has(w, "p", "")) {
+        return false;
+    }
+    args.iter().any(|w| w.contains('='))
+        || opts.iter().any(|w| w.starts_with('-') && !w.strip_prefix('-').is_some_and(|l| !l.is_empty() && l.chars().all(|c| matches!(c, 'p' | 'x'))))
+}
+
+/// `xattr -l`/`-p` combined with write/delete/clear flags (`-w`, `-d`, `-c`).
+fn xattr_modifies_when_reading(args: &[String]) -> bool {
+    let opts = options_part(args);
+    if !opts.iter().any(|w| short_has(w, "lp", "")) {
+        return false;
+    }
+    opts.iter().any(|w| short_has(w, "wdc", ""))
 }
 
 /// `git config` that changes a config file rather than reading it: a name and a value, `set`, `unset`, `edit`..., or an
@@ -650,7 +960,11 @@ fn git_config_writes(args: &[String]) -> bool {
 /// (GNU `e`, `s///e`), and in-place edits written in ways `is_in_place_writer` does not see (`-ni`, `--in-place=.bak`).
 /// A script read from a file (`-f`) is not known, so it counts too; GNU `--sandbox` turns all of them off.
 fn sed_runs_or_writes(args: &[String]) -> bool {
-    if options_part(args).iter().any(|w| long_opt(w, "--sandbox", 4)) {
+    let opts = options_part(args);
+    if opts.iter().any(|w| long_opt(w, "--in-place", 4) || short_has(w, "i", "efl")) {
+        return true;
+    }
+    if opts.iter().any(|w| long_opt(w, "--sandbox", 4)) {
         return false;
     }
     let (mut scripts, mut explicit, mut first) = (vec![], false, None);
@@ -787,7 +1101,8 @@ fn sed_script_runs_or_writes(script: &str) -> bool {
                 }
                 break;
             },
-            'r' | 'R' | '#' => skip_to(&mut i, &['\n']),
+            'r' | 'R' => return true,
+            '#' => skip_to(&mut i, &['\n']),
             'b' | 't' | 'T' | ':' | 'v' => skip_to(&mut i, &[';', '\n', '}']),
             'q' | 'Q' | 'l' | 'L' => {
                 while cs.get(i).is_some_and(|c| c.is_ascii_digit() || *c == ' ') {
@@ -889,9 +1204,84 @@ fn awk_program_runs_or_writes(p: &str) -> bool {
     false
 }
 
-/// Programs that print the files named as their operands (in whole or in part); `grep`, `egrep`, `fgrep` and `rg`
-/// take a pattern first.
-const READERS: &[&str] = &["cat", "tac", "head", "tail", "less", "more", "nl", "od", "xxd", "hexdump", "strings", "base64", "grep", "egrep", "fgrep", "rg"];
+/// Programs that read or inspect the files named as their operands; `grep`/`rg` take a pattern first, `sed` a script
+/// first, `xattr -p` an attribute name first, and `defaults read` a domain/plist path after `read`.
+const READERS: &[&str] = &[
+    "cat", "tac", "head", "tail", "less", "more", "nl", "od", "xxd", "hexdump", "strings", "base64", "grep", "egrep", "fgrep", "rg",
+    "cut", "uniq", "comm", "diff", "fmt", "fold", "rev", "paste", "join", "sort", "gsort", "sed", "gsed",
+    "stat", "file", "du", "otool", "nm", "llvm-nm", "dwarfdump", "llvm-dwarfdump", "llvm-objdump", "mdls",
+    "unzip", "tar", "gtar", "bsdtar", "defaults", "plutil", "codesign", "xattr",
+];
+
+/// True when `w` is an option of `name` whose next word is a non-path argument (delimiter, expression, count, arch...),
+/// so `read_paths` does not mistake values like `cut -d /` or `sed -e '/foo/p'` for external file paths.
+fn skips_non_path_arg(name: &str, w: &str) -> bool {
+    if w.contains('=') || !w.starts_with('-') || w == "-" {
+        return false;
+    }
+    match name {
+        "cut" => matches!(w, "-b" | "-c" | "-f" | "-d" | "--bytes" | "--characters" | "--fields" | "--delimiter" | "--output-delimiter"),
+        "paste" => matches!(w, "-d" | "--delimiters"),
+        "join" => matches!(w, "-1" | "-2" | "-a" | "-e" | "-j" | "-o" | "-t" | "-v"),
+        "sort" | "gsort" => matches!(w, "-k" | "-t" | "-S" | "-T" | "--key" | "--field-separator" | "--buffer-size" | "--temporary-directory" | "--parallel" | "--batch-size" | "--sort"),
+        "uniq" => matches!(w, "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars"),
+        "fold" => matches!(w, "-w" | "--width"),
+        "fmt" => matches!(w, "-w" | "-g" | "-p" | "--width" | "--goal" | "--prefix"),
+        "diff" => matches!(w, "-U" | "-C" | "-I" | "-W" | "-x" | "-F" | "-L" | "-S" | "--ignore-matching-lines" | "--width" | "--exclude" | "--show-function-line" | "--label" | "--starting-file" | "--tabsize" | "--horizon-lines" | "--palette"),
+        "sed" | "gsed" => matches!(w, "-e" | "-l" | "--expression" | "--line-length"),
+        "grep" | "egrep" | "fgrep" | "rg" => matches!(w, "-e" | "--regexp" | "-m" | "--max-count" | "-A" | "-B" | "-C" | "--after-context" | "--before-context" | "--context" | "-g" | "--glob" | "-t" | "--type" | "-T" | "--type-not"),
+        "stat" => matches!(w, "-c" | "--format" | "--printf"),
+        "du" => matches!(w, "-d" | "-B" | "-I" | "-t" | "--max-depth" | "--block-size" | "--exclude" | "--threshold" | "--time-style"),
+        "file" => matches!(w, "-e" | "-F" | "-P" | "--exclude" | "--exclude-quiet" | "--separator" | "--parameter"),
+        "otool" => matches!(w, "-arch" | "-p" | "-mcpu"),
+        "nm" | "llvm-nm" => matches!(w, "-arch" | "-t" | "--format" | "--radix"),
+        "dwarfdump" | "llvm-dwarfdump" => matches!(w, "-arch" | "--arch" | "--lookup" | "--name" | "--find" | "--parent-recurse-depth" | "--recurse-depth"),
+        "llvm-objdump" => matches!(w, "-arch" | "--arch" | "--triple" | "--mcpu" | "--mattr" | "--section" | "-j" | "--start-address" | "--stop-address" | "--disassemble-symbols"),
+        "mdls" => matches!(w, "-name" | "-nullMarker" | "-plist"),
+        "codesign" => matches!(w, "--entitlements"),
+        "defaults" => matches!(w, "-app" | "-host"),
+        _ => false,
+    }
+}
+
+/// Inline `--opt=PATH` forms that read a file on disk.
+fn inline_read_path<'a>(name: &str, w: &'a str) -> Option<&'a str> {
+    let (k, v) = w.split_once('=')?;
+    match name {
+        "diff" if matches!(k, "--from-file" | "--to-file" | "--exclude-from") => Some(v),
+        "file" if matches!(k, "--magic-file" | "--files-from") => Some(v),
+        "grep" | "egrep" | "fgrep" | "rg" if k == "--file" => Some(v),
+        _ => None,
+    }
+}
+
+/// Archive path read by `tar -tf`/`-tvf`/`-f`/`--file=`.
+fn tar_archive_path(args: &[(String, String)]) -> Option<String> {
+    let mut j = 0;
+    while let Some((raw, w)) = args.get(j) {
+        j += 1;
+        if let Some(n) = redirection_words(raw) {
+            j += n - 1;
+            continue;
+        }
+        if w == "--" {
+            break;
+        }
+        if w == "--file" {
+            return args.get(j).map(|(_, v)| v.clone());
+        }
+        if let Some(val) = w.strip_prefix("--file=") {
+            return Some(val.to_string());
+        }
+        if let Some(cluster) = w.strip_prefix('-').filter(|c| !c.is_empty() && !c.starts_with('-')) {
+            if let Some(pos) = cluster.find('f') {
+                let rest = &cluster[pos + 1..];
+                return if rest.is_empty() { args.get(j).map(|(_, v)| v.clone()) } else { Some(rest.to_string()) };
+            }
+        }
+    }
+    None
+}
 
 /// The paths a command (`pairs`, its `(raw, unquoted)` words, with the program `name` at `prog`) reads, for the
 /// external-directory check: input redirections and the operands of `READERS`, with a leading `$HOME` written as
@@ -916,31 +1306,53 @@ fn read_paths(pairs: &[(String, String)], prog: usize, name: &str) -> (Vec<Strin
     }
     if READERS.contains(&name) {
         let args = &pairs[(prog + 1).min(pairs.len())..];
-        let vals: Vec<String> = args.iter().map(|(_, v)| v.clone()).collect();
-        let pattern_first = matches!(name, "grep" | "egrep" | "fgrep" | "rg")
-            && !options_part(&vals).iter().any(|w| short_has(w, "ef", "") || long_opt(w, "--regexp", 5) || long_opt(w, "--file", 4));
-        let (mut operands, mut skipped) = (false, !pattern_first);
-        let mut j = 0;
-        while let Some((raw, w)) = args.get(j) {
-            j += 1;
-            // Redirections were taken above (a `>` target is a write, which makes the command opaque anyway).
-            if let Some(n) = redirection_words(raw) {
-                j += n - 1;
-                continue;
+        if matches!(name, "tar" | "gtar" | "bsdtar") {
+            paths.extend(tar_archive_path(args));
+        } else {
+            let vals: Vec<String> = args.iter().map(|(_, v)| v.clone()).collect();
+            let opts = options_part(&vals);
+            let skip_first_operand = match name {
+                "grep" | "egrep" | "fgrep" | "rg" => {
+                    !opts.iter().any(|w| short_has(w, "ef", "") || long_opt(w, "--regexp", 5) || long_opt(w, "--file", 4))
+                }
+                "sed" | "gsed" => {
+                    !opts.iter().any(|w| short_has(w, "ef", "") || long_opt(w, "--expression", 3) || long_opt(w, "--file", 4))
+                }
+                "xattr" => opts.iter().any(|w| short_has(w, "p", "")),
+                "defaults" => true,
+                _ => false,
+            };
+            let take_one = matches!(name, "unzip" | "defaults");
+            let (mut operands, mut skipped) = (false, !skip_first_operand);
+            let mut j = 0;
+            while let Some((raw, w)) = args.get(j) {
+                j += 1;
+                // Redirections were taken above (a `>` target is a write, which makes the command opaque anyway).
+                if let Some(n) = redirection_words(raw) {
+                    j += n - 1;
+                    continue;
+                }
+                if !operands && w == "--" {
+                    operands = true;
+                    continue;
+                }
+                if !operands && w.starts_with('-') && w != "-" {
+                    if let Some(p) = inline_read_path(name, w) {
+                        paths.push(p.to_string());
+                    } else if skips_non_path_arg(name, w) {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if !skipped {
+                    skipped = true;
+                    continue;
+                }
+                paths.push(w.clone());
+                if take_one {
+                    break;
+                }
             }
-            if !operands && w == "--" {
-                operands = true;
-                continue;
-            }
-            // Options are skipped; an option's argument is taken as an operand, which can only add a check.
-            if !operands && w.starts_with('-') && w != "-" {
-                continue;
-            }
-            if !skipped {
-                skipped = true;
-                continue;
-            }
-            paths.push(w.clone());
         }
     }
     let paths: Vec<String> = paths
@@ -1897,5 +2309,59 @@ mod tests {
         }
         // The command that really runs is saved by its own pattern.
         assert_eq!(save_pattern(&parse("/bin/rm x").commands[1].words), "rm *");
+    }
+
+    #[test]
+    fn expanded_readers_and_unsafe_flags_are_parsed_for_issue_75() {
+        let dirs = |c: &str| parse(c).commands.into_iter().flat_map(|c| c.dirs).collect::<Vec<_>>();
+        // File-reading commands report operands for external_directory checks without misreading non-path option args.
+        assert_eq!(dirs("cut -d / -f 1 /etc/passwd"), ["/etc/passwd"]);
+        assert_eq!(dirs("cut -d / -f 1 src/main.rs"), ["src/main.rs"]);
+        assert_eq!(dirs("paste -d / a.txt /etc/hosts"), ["a.txt", "/etc/hosts"]);
+        assert_eq!(dirs("diff -u -I /foo a.txt /etc/hosts"), ["a.txt", "/etc/hosts"]);
+        assert_eq!(dirs("diff --from-file=/etc/hosts a.txt"), ["/etc/hosts", "a.txt"]);
+        assert_eq!(dirs("sort -t / -k 2 /etc/passwd"), ["/etc/passwd"]);
+        assert_eq!(dirs("uniq -f 1 /etc/hosts"), ["/etc/hosts"]);
+        assert_eq!(dirs("sed -n '1,20p' /etc/hosts"), ["/etc/hosts"]);
+        assert_eq!(dirs("sed -n -e '/foo/p' src/lib.rs"), ["src/lib.rs"]);
+        assert_eq!(dirs("stat -c '%s %n' /etc/hosts"), ["/etc/hosts"]);
+        assert_eq!(dirs("file /etc/hosts"), ["/etc/hosts"]);
+        assert_eq!(dirs("du -d 1 /etc"), ["/etc"]);
+        assert_eq!(dirs("otool -L -arch x86_64 /usr/bin/ls"), ["/usr/bin/ls"]);
+        assert_eq!(dirs("nm -u /usr/bin/ls"), ["/usr/bin/ls"]);
+        assert_eq!(dirs("llvm-nm /usr/bin/ls"), ["/usr/bin/ls"]);
+        assert_eq!(dirs("dwarfdump --uuid /usr/bin/ls"), ["/usr/bin/ls"]);
+        assert_eq!(dirs("llvm-objdump -h /usr/bin/ls"), ["/usr/bin/ls"]);
+        assert_eq!(dirs("mdls -name kMDItemContentType /etc/hosts"), ["/etc/hosts"]);
+        assert_eq!(dirs("unzip -l /tmp/a.zip 'dir/*'"), ["/tmp/a.zip"]);
+        assert_eq!(dirs("tar -tf /tmp/a.tar /etc/hosts"), ["/tmp/a.tar"]);
+        assert_eq!(dirs("tar -tvf -"), Vec::<String>::new());
+        assert_eq!(dirs("defaults read /Library/Preferences/foo.plist KeyName"), ["/Library/Preferences/foo.plist"]);
+        assert_eq!(dirs("plutil -p /Library/Preferences/foo.plist"), ["/Library/Preferences/foo.plist"]);
+        assert_eq!(dirs("codesign -dv --entitlements - /Applications/Foo.app"), ["/Applications/Foo.app"]);
+        assert_eq!(dirs("codesign -dv --verbose /Applications/Foo.app"), ["/Applications/Foo.app"]);
+        assert!(parse("codesign -dv --verbose .env").opaque);
+        assert!(parse("diff --unified .env b.txt").opaque);
+        assert_eq!(dirs("xattr -l /etc/hosts"), ["/etc/hosts"]);
+        assert_eq!(dirs("xattr -p com.apple.quarantine /etc/hosts"), ["/etc/hosts"]);
+
+        // `command -v` is a lookup, not a wrapper around `git`; `command rm` still unwraps to `rm`,
+        // and `save_pattern` never widens `command -v git` to `command *`.
+        let p = parse("command -v git");
+        assert!(!p.opaque);
+        assert_eq!(p.commands.len(), 1);
+        assert_eq!(p.commands[0].text, "command -v git");
+        assert_eq!(save_pattern(&p.commands[0].words), "command -v git");
+        assert_eq!(save_pattern(&parse("command -v ls").commands[0].words), "command -v ls *");
+        assert!(parse("command -v -x git").opaque, "unknown flag on command stays opaque");
+        assert_eq!(texts("command -p rm x"), ["command -p rm x", "rm x"]);
+
+        // Read-only `date` forms stay non-opaque while clock-setting or file-reading forms are opaque.
+        for c in ["date", "date -u +%Y-%m-%d", "date -r 1700000000", "date -d 'yesterday'", "date -j -f '%Y-%m-%d' '2026-01-01' '+%s'", "mdls -plist - Cargo.toml", "codesign -dv --entitlements :- target/moco"] {
+            assert!(!parse(c).opaque, "{c}");
+        }
+        for c in ["date -s '2020-01-01'", "date 01010000", "date -f /etc/hosts", "uniq a.txt b.txt", "arch -x86_64 ls", "hostname foo", "mdls -plist out.plist Cargo.toml", "sed -n '1r /etc/passwd' f", "sed --sandbox --in-place=.bak 's/a/b/' f"] {
+            assert!(parse(c).opaque, "{c}");
+        }
     }
 }
